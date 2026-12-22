@@ -1,6 +1,7 @@
 package legacy
 
 import (
+	"errors"
 	"net/url"
 	"time"
 
@@ -24,6 +25,8 @@ func Dial(rawURL string) (*Producer, error) {
 
 	err = client.StartMedia(query.Get("subtype"), "")
 	if err != nil {
+		// Some of the start commands may have been delivered already.
+		_ = client.StopMedia()
 		_ = client.Close()
 		return nil, err
 	}
@@ -229,6 +232,7 @@ func (c *Producer) Start() error {
 }
 
 func (c *Producer) Stop() error {
-	_ = c.client.StopMedia()
-	return c.Connection.Stop()
+	// Close the connection in any case, but don't hide a failed stop: it can
+	// leave a battery camera streaming with nobody watching.
+	return errors.Join(c.client.StopMedia(), c.Connection.Stop())
 }

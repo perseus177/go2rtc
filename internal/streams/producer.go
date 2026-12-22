@@ -260,7 +260,9 @@ func (p *Producer) stop() {
 	log.Debug().Msgf("[streams] stop producer url=%s", p.url)
 
 	if p.conn != nil {
-		_ = p.conn.Stop()
+		if err := p.conn.Stop(); err != nil {
+			log.Warn().Err(err).Msg("[streams] stop producer failed")
+		}
 		p.conn = nil
 	}
 

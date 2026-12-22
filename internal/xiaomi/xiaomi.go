@@ -240,6 +240,21 @@ func getLegacyURL(url *url.URL) (string, error) {
 		return "", err
 	}
 
+	// The cloud can answer with success and still issue nothing. Dialling with
+	// empty credentials then fails with a misleading "unsupported model", so
+	// say what really happened, including the reply's status fields.
+	if v.UID == "" || (v.Sign == "" && v.Password == "") {
+		var status struct {
+			Ret    json.RawMessage `json:"ret"`
+			Region string          `json:"region"`
+		}
+		_ = json.Unmarshal(res, &status)
+		return "", fmt.Errorf(
+			"xiaomi: cloud issued no P2P credentials for did=%s (ret=%s region=%q uid=%t sign=%t password=%t)",
+			query.Get("did"), status.Ret, status.Region, v.UID != "", v.Sign != "", v.Password != "",
+		)
+	}
+
 	query.Set("uid", v.UID)
 
 	if v.Sign != "" {
