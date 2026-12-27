@@ -22,61 +22,103 @@ import (
 
 func Init() {
 	var v struct {
-		Cfg map[string]string `yaml:"xiaomi"`
+		Cfg       map[string]string `yaml:"xiaomi"`
+		Passcodes map[string]string `yaml:"xiaomi_passcode"`
 	}
 	app.LoadConfig(&v)
 
 	tokens = v.Cfg
+	passcodes = v.Passcodes
 
 	log = app.GetLogger("xiaomi")
 
 	loadP2PCache()
 
 	streams.HandleFunc("xiaomi", func(rawURL string) (core.Producer, error) {
-		u, err := url.Parse(rawURL)
-		if err != nil {
-			return nil, err
-		}
-
-		var cached *cachedProducer
-		if u.User != nil {
-			var age time.Duration
-			rawURL, age, err = getCameraURL(u)
-			if err != nil {
-				return nil, err
-			}
-			if age > 0 {
-				cached = &cachedProducer{did: u.Query().Get("did"), age: age}
-			}
-		}
-
-		log.Debug().Msgf("xiaomi: dial %s", rawURL)
-
-		prod, err := xiaomi.Dial(rawURL)
-		if err != nil {
-			if cached != nil {
-				// Could not even connect with them; they are no good.
-				log.Warn().Msgf(
-					"xiaomi: cached P2P credentials for did=%s rejected (%s), dropping them",
-					cached.did, err,
-				)
-				forgetP2P(cached.did)
-			}
-			return nil, err
-		}
-		if cached != nil {
-			cached.Producer = prod
-			return cached, nil
-		}
-		return prod, nil
+		started := time.Now()
+		prod, stage, err := openCamera(rawURL)
+		logOpen(rawURL, stage, time.Since(started), err)
+		return prod, err
 	})
 
 	api.HandleFunc("api/xiaomi", apiXiaomi)
 }
 
+// Where opening a camera failed.
+const (
+	stageCloud  = "cloud"  // getting the P2P credentials
+	stageDevice = "device" // connecting to the device and waiting for video
+)
+
+func openCamera(rawURL string) (core.Producer, string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, stageCloud, err
+	}
+
+	var cached *cachedProducer
+	if u.User != nil {
+		var age time.Duration
+		rawURL, age, err = getCameraURL(u)
+		if err != nil {
+			return nil, stageCloud, err
+		}
+		if age > 0 {
+			cached = &cachedProducer{did: u.Query().Get("did"), age: age}
+		}
+	}
+
+	log.Debug().Msgf("xiaomi: dial %s", rawURL)
+
+	prod, err := xiaomi.Dial(rawURL)
+	if err != nil {
+		if cached != nil {
+			// Could not even connect with them; they are no good.
+			log.Warn().Msgf(
+				"xiaomi: cached P2P credentials for did=%s rejected (%s), dropping them",
+				cached.did, err,
+			)
+			forgetP2P(cached.did)
+		}
+		return nil, stageDevice, err
+	}
+	if cached != nil {
+		cached.Producer = prod
+		return cached, stageDevice, nil
+	}
+	return prod, stageDevice, nil
+}
+
+// logOpen writes one line per attempt to open a camera. The viewers can't be
+// relied on for that: RTSP logs a failure without saying which device it was,
+// WebRTC and MSE log theirs only at debug level. The format is read by the
+// Home Assistant integration.
+func logOpen(rawURL, stage string, took time.Duration, err error) {
+	u, parseErr := url.Parse(rawURL)
+	if parseErr != nil {
+		return
+	}
+	query := u.Query()
+	did, mac := query.Get("did"), query.Get("mac")
+
+	if err != nil {
+		log.Warn().Msgf(
+			"xiaomi: open failed did=%s mac=%s stage=%s after=%.1fs error=%q",
+			did, mac, stage, took.Seconds(), err.Error(),
+		)
+		return
+	}
+	log.Debug().Msgf("xiaomi: opened did=%s mac=%s after=%.1fs", did, mac, took.Seconds())
+}
+
 var log zerolog.Logger
 
 var tokens map[string]string
+
+// passcodes by did. A device protected with a passcode in the Mi Home app gets
+// no P2P credentials unless the request carries it. They live in the config
+// and not in the stream URL, because URLs are logged and listed by the API.
+var passcodes map[string]string
 var clouds map[string]*xiaomi.Cloud
 var cloudsMu sync.Mutex
 
@@ -213,6 +255,20 @@ func getCloudCameraURL(url *url.URL) (string, error) {
 	return getMissURL(url)
 }
 
+// devicePassParams is the request for P2P credentials. The Mi Home app adds the
+// passcode only for a device that has one.
+func devicePassParams(did string, clientPublic []byte, passcode string) (string, error) {
+	params := map[string]string{
+		"did":           did,
+		"toSignAppData": hex.EncodeToString(clientPublic),
+	}
+	if passcode != "" {
+		params["pincode"] = passcode
+	}
+	b, err := json.Marshal(params)
+	return string(b), err
+}
+
 func getLegacyURL(url *url.URL) (string, error) {
 	query := url.Query()
 
@@ -221,7 +277,13 @@ func getLegacyURL(url *url.URL) (string, error) {
 		return "", err
 	}
 
-	params := fmt.Sprintf(`{"did":"%s","toSignAppData":"%x"}`, query.Get("did"), clientPublic)
+	did := query.Get("did")
+	passcode := passcodes[did]
+
+	params, err := devicePassParams(did, clientPublic, passcode)
+	if err != nil {
+		return "", err
+	}
 
 	userID := url.User.Username()
 	region, _ := url.User.Password()
@@ -250,8 +312,8 @@ func getLegacyURL(url *url.URL) (string, error) {
 		}
 		_ = json.Unmarshal(res, &status)
 		return "", fmt.Errorf(
-			"xiaomi: cloud issued no P2P credentials for did=%s (ret=%s region=%q uid=%t sign=%t password=%t)",
-			query.Get("did"), status.Ret, status.Region, v.UID != "", v.Sign != "", v.Password != "",
+			"xiaomi: cloud issued no P2P credentials for did=%s (ret=%s region=%q uid=%t sign=%t password=%t passcode_sent=%t)",
+			did, status.Ret, status.Region, v.UID != "", v.Sign != "", v.Password != "", passcode != "",
 		)
 	}
 

@@ -2,6 +2,7 @@ package legacy
 
 import (
 	"errors"
+	"fmt"
 	"net/url"
 	"time"
 
@@ -26,17 +27,15 @@ func Dial(rawURL string) (*Producer, error) {
 	err = client.StartMedia(query.Get("subtype"), "")
 	if err != nil {
 		// Some of the start commands may have been delivered already.
-		_ = client.StopMedia()
-		_ = client.Close()
-		return nil, err
+		abort(client)
+		return nil, fmt.Errorf("xiaomi: start media: %w", err)
 	}
 
 	medias, err := probe(client)
 	if err != nil {
 		// StartMedia has already woken the camera; without a stop it would
 		// stay up after a failed probe.
-		_ = client.StopMedia()
-		_ = client.Close()
+		abort(client)
 		return nil, err
 	}
 
@@ -55,6 +54,15 @@ func Dial(rawURL string) (*Producer, error) {
 	return c, nil
 }
 
+// abort stops the media and closes a client whose start failed. The deadline
+// of the failed step has usually expired by now, and an expired deadline fails
+// writes as well, so without a new one the stop would never leave this host.
+func abort(client *Client) {
+	_ = client.SetDeadline(time.Now().Add(2500 * time.Millisecond))
+	_ = client.StopMedia()
+	_ = client.Close()
+}
+
 type Producer struct {
 	core.Connection
 	client *Client
@@ -67,6 +75,7 @@ func probe(client *Client) ([]*core.Media, error) {
 
 	var vcodec, acodec *core.Codec
 	var videoAt time.Time
+	var packets int
 
 	for {
 		// 0   5000      codec
@@ -80,8 +89,13 @@ func probe(client *Client) ([]*core.Media, error) {
 		// 18  0000
 		hdr, payload, err := client.ReadPacket()
 		if err != nil {
-			return nil, err
+			// Tell a silent camera from one that sends something unusable.
+			if packets == 0 {
+				return nil, fmt.Errorf("xiaomi: no media: %w", err)
+			}
+			return nil, fmt.Errorf("xiaomi: no video in %d packets: %w", packets, err)
 		}
+		packets++
 
 		switch codec := hdr[0]; codec {
 		case tutk.CodecH264, tutk.CodecH265:

@@ -35,7 +35,7 @@ func Dial(host, uid, username, password string) (*Conn, error) {
 	}
 	if err != nil {
 		_ = c.Close()
-		return nil, err
+		return nil, fmt.Errorf("tutk: connect: %w", err)
 	}
 
 	if c.ver[0] >= 25 {
@@ -46,7 +46,7 @@ func Dial(host, uid, username, password string) (*Conn, error) {
 
 	if err = c.clientStart(username, password); err != nil {
 		_ = c.Close()
-		return nil, err
+		return nil, fmt.Errorf("tutk: login: %w", err)
 	}
 
 	go c.worker()
