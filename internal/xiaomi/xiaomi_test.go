@@ -3,6 +3,7 @@ package xiaomi
 import (
 	"bytes"
 	"errors"
+	"net/url"
 	"testing"
 	"time"
 
@@ -18,6 +19,12 @@ func TestDevicePassParams(t *testing.T) {
 	params, err = devicePassParams("123", []byte{0xab, 0xcd}, "0042")
 	require.NoError(t, err)
 	require.JSONEq(t, `{"did":"123","toSignAppData":"abcd","pincode":"0042"}`, params)
+}
+
+func TestWakeUpOnlySleepers(t *testing.T) {
+	u, err := url.Parse("xiaomi://1:cn@192.168.1.2?did=123&model=chuangmi.camera.v2")
+	require.NoError(t, err)
+	require.Nil(t, wakeUpCamera(u))
 }
 
 // The Home Assistant integration parses these lines.
@@ -43,6 +50,13 @@ func TestLogOpen(t *testing.T) {
 	logOpen(rawURL, stageDevice, 16400*time.Millisecond, "answered 0", "", nil)
 	require.Equal(t,
 		`DBG xiaomi: opened did=123 mac=AABBCCDDEEFF after=16.4s wakeup="answered 0" messages=""`+"\n",
+		buf.String(),
+	)
+
+	buf.Reset()
+	logWakeUp("123", "AABBCCDDEEFF", 6*time.Second, `no result: {"code":0}`)
+	require.Equal(t,
+		`DBG xiaomi: wakeup did=123 mac=AABBCCDDEEFF after=6.0s answer="no result: {\"code\":0}"`+"\n",
 		buf.String(),
 	)
 }

@@ -59,17 +59,19 @@ func openCamera(rawURL string) (prod core.Producer, stage, wakeup string, err er
 
 	var cached *cachedProducer
 	if u.User != nil {
-		// It is not known which models need to be awakened.
-		// Probably all the doorbells and all the battery cameras.
-		model := u.Query().Get("model")
-		if strings.Contains(model, ".cateye.") || strings.Contains(model, ".gateway.") {
-			wakeup = wakeUpCamera(u)
-		}
+		// Whatever the outcome, report the answer if it has come by then.
+		answer := wakeUpCamera(u)
+		defer func() {
+			select {
+			case wakeup = <-answer:
+			default:
+			}
+		}()
 
 		var age time.Duration
 		rawURL, age, err = getCameraURL(u)
 		if err != nil {
-			return nil, stageCloud, wakeup, err
+			return nil, stageCloud, "", err
 		}
 		if age > 0 {
 			cached = &cachedProducer{did: u.Query().Get("did"), age: age}
@@ -88,13 +90,13 @@ func openCamera(rawURL string) (prod core.Producer, stage, wakeup string, err er
 			)
 			forgetP2P(cached.did)
 		}
-		return nil, stageDevice, wakeup, err
+		return nil, stageDevice, "", err
 	}
 	if cached != nil {
 		cached.Producer = prod
-		return cached, stageDevice, wakeup, nil
+		return cached, stageDevice, "", nil
 	}
-	return prod, stageDevice, wakeup, nil
+	return prod, stageDevice, "", nil
 }
 
 // gatewayMessages is what the device said on its own while the camera was being
@@ -419,17 +421,50 @@ func getVendorName(i byte) string {
 	return fmt.Sprintf("%d", i)
 }
 
-// wakeUpCamera asks the cloud to wake the camera and returns the answer. The
-// stream is tried whatever it is, but it helps to explain a camera that stays
-// silent.
-func wakeUpCamera(url *url.URL) string {
-	const params = `{"id":1,"method":"wakeup","params":{"video":"1"}}`
-	did := url.Query().Get("did")
-	res, err := cloudUserRequest(url.User, "/home/rpc/"+did, params)
-	if err != nil {
-		return strings.TrimPrefix(err.Error(), "xiaomi: ")
+// wakeUpCamera asks the cloud to wake the camera, for the models that sleep, and
+// sends the answer to the returned channel.
+//
+// Nobody waits for it. On an IMILAB EC2 gateway it takes about 6 seconds with a
+// working camera and with a dead one alike, which used to delay every start,
+// while the camera sends video 4 seconds after it is asked to. The call still
+// leaves first, so a camera that does need it gets it no later than before.
+func wakeUpCamera(u *url.URL) <-chan string {
+	query := u.Query()
+	did, mac, model := query.Get("did"), query.Get("mac"), query.Get("model")
+
+	// It is not known which models need to be awakened.
+	// Probably all the doorbells and all the battery cameras.
+	if !strings.Contains(model, ".cateye.") && !strings.Contains(model, ".gateway.") {
+		return nil
 	}
-	return "answered " + string(res[:min(len(res), 160)])
+
+	// The caller goes on to change the URL, so take what is needed from it now.
+	user := u.User
+	answer := make(chan string, 1)
+
+	go func() {
+		const params = `{"id":1,"method":"wakeup","params":{"video":"1"}}`
+
+		started := time.Now()
+		res, err := cloudUserRequest(user, "/home/rpc/"+did, params)
+
+		text := fmt.Sprintf("answered %.160s", res)
+		if err != nil {
+			text = strings.TrimPrefix(err.Error(), "xiaomi: ")
+		}
+		logWakeUp(did, mac, time.Since(started), text)
+		answer <- text
+	}()
+
+	return answer
+}
+
+// logWakeUp has a line of its own, because a camera can be up before the answer
+// comes. The format is read by the Home Assistant integration.
+func logWakeUp(did, mac string, took time.Duration, answer string) {
+	log.Debug().Msgf(
+		"xiaomi: wakeup did=%s mac=%s after=%.1fs answer=%q", did, mac, took.Seconds(), answer,
+	)
 }
 
 func apiXiaomi(w http.ResponseWriter, r *http.Request) {

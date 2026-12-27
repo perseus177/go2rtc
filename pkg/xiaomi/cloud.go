@@ -461,20 +461,30 @@ func (c *Cloud) Request(baseURL, apiURL, params string, headers map[string]strin
 		return nil, err
 	}
 
-	var res1 struct {
+	return parseReply(plaintext)
+}
+
+// parseReply returns the result from a cloud reply. A call the cloud relays to
+// a device can fail there although the cloud reports success; such a reply has
+// no result, and what it has instead is worth seeing.
+func parseReply(reply []byte) ([]byte, error) {
+	var v struct {
 		Code    int             `json:"code"`
 		Message string          `json:"message"`
 		Result  json.RawMessage `json:"result"`
 	}
-	if err = json.Unmarshal(plaintext, &res1); err != nil {
+	if err := json.Unmarshal(reply, &v); err != nil {
 		return nil, err
 	}
 
-	if res1.Code != 0 {
-		return nil, errors.New("xiaomi: " + res1.Message)
+	if v.Code != 0 {
+		return nil, errors.New("xiaomi: " + v.Message)
+	}
+	if len(v.Result) == 0 {
+		return nil, fmt.Errorf("xiaomi: no result: %.300s", reply)
 	}
 
-	return res1.Result, nil
+	return v.Result, nil
 }
 
 func readLoginResponse(rc io.ReadCloser, v any) ([]byte, error) {
