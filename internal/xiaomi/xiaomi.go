@@ -17,6 +17,7 @@ import (
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/xiaomi"
 	"github.com/AlexxIT/go2rtc/pkg/xiaomi/crypto"
+	"github.com/AlexxIT/go2rtc/pkg/xiaomi/legacy"
 	"github.com/rs/zerolog"
 )
 
@@ -36,8 +37,8 @@ func Init() {
 
 	streams.HandleFunc("xiaomi", func(rawURL string) (core.Producer, error) {
 		started := time.Now()
-		prod, stage, err := openCamera(rawURL)
-		logOpen(rawURL, stage, time.Since(started), err)
+		prod, stage, wakeup, err := openCamera(rawURL)
+		logOpen(rawURL, stage, time.Since(started), wakeup, gatewayMessages(prod, err), err)
 		return prod, err
 	})
 
@@ -50,18 +51,25 @@ const (
 	stageDevice = "device" // connecting to the device and waiting for video
 )
 
-func openCamera(rawURL string) (core.Producer, string, error) {
+func openCamera(rawURL string) (prod core.Producer, stage, wakeup string, err error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, stageCloud, err
+		return nil, stageCloud, "", err
 	}
 
 	var cached *cachedProducer
 	if u.User != nil {
+		// It is not known which models need to be awakened.
+		// Probably all the doorbells and all the battery cameras.
+		model := u.Query().Get("model")
+		if strings.Contains(model, ".cateye.") || strings.Contains(model, ".gateway.") {
+			wakeup = wakeUpCamera(u)
+		}
+
 		var age time.Duration
 		rawURL, age, err = getCameraURL(u)
 		if err != nil {
-			return nil, stageCloud, err
+			return nil, stageCloud, wakeup, err
 		}
 		if age > 0 {
 			cached = &cachedProducer{did: u.Query().Get("did"), age: age}
@@ -70,7 +78,7 @@ func openCamera(rawURL string) (core.Producer, string, error) {
 
 	log.Debug().Msgf("xiaomi: dial %s", rawURL)
 
-	prod, err := xiaomi.Dial(rawURL)
+	prod, err = xiaomi.Dial(rawURL)
 	if err != nil {
 		if cached != nil {
 			// Could not even connect with them; they are no good.
@@ -80,20 +88,40 @@ func openCamera(rawURL string) (core.Producer, string, error) {
 			)
 			forgetP2P(cached.did)
 		}
-		return nil, stageDevice, err
+		return nil, stageDevice, wakeup, err
 	}
 	if cached != nil {
 		cached.Producer = prod
-		return cached, stageDevice, nil
+		return cached, stageDevice, wakeup, nil
 	}
-	return prod, stageDevice, nil
+	return prod, stageDevice, wakeup, nil
+}
+
+// gatewayMessages is what the device said on its own while the camera was being
+// opened, whether that worked or not. A failure means little without knowing
+// what the same device says when all is well.
+func gatewayMessages(prod core.Producer, err error) string {
+	if err != nil {
+		var startErr *legacy.StartError
+		if errors.As(err, &startErr) {
+			return startErr.Messages
+		}
+		return ""
+	}
+	if cached, ok := prod.(*cachedProducer); ok {
+		prod = cached.Producer
+	}
+	if lp, ok := prod.(*legacy.Producer); ok {
+		return lp.Messages()
+	}
+	return ""
 }
 
 // logOpen writes one line per attempt to open a camera. The viewers can't be
 // relied on for that: RTSP logs a failure without saying which device it was,
 // WebRTC and MSE log theirs only at debug level. The format is read by the
 // Home Assistant integration.
-func logOpen(rawURL, stage string, took time.Duration, err error) {
+func logOpen(rawURL, stage string, took time.Duration, wakeup, messages string, err error) {
 	u, parseErr := url.Parse(rawURL)
 	if parseErr != nil {
 		return
@@ -103,12 +131,15 @@ func logOpen(rawURL, stage string, took time.Duration, err error) {
 
 	if err != nil {
 		log.Warn().Msgf(
-			"xiaomi: open failed did=%s mac=%s stage=%s after=%.1fs error=%q",
-			did, mac, stage, took.Seconds(), err.Error(),
+			"xiaomi: open failed did=%s mac=%s stage=%s after=%.1fs wakeup=%q messages=%q error=%q",
+			did, mac, stage, took.Seconds(), wakeup, messages, err.Error(),
 		)
 		return
 	}
-	log.Debug().Msgf("xiaomi: opened did=%s mac=%s after=%.1fs", did, mac, took.Seconds())
+	log.Debug().Msgf(
+		"xiaomi: opened did=%s mac=%s after=%.1fs wakeup=%q messages=%q",
+		did, mac, took.Seconds(), wakeup, messages,
+	)
 }
 
 var log zerolog.Logger
@@ -240,12 +271,6 @@ func getCameraURL(u *url.URL) (string, time.Duration, error) {
 
 func getCloudCameraURL(url *url.URL) (string, error) {
 	model := url.Query().Get("model")
-
-	// It is not known which models need to be awakened.
-	// Probably all the doorbells and all the battery cameras.
-	if strings.Contains(model, ".cateye.") || strings.Contains(model, ".gateway.") {
-		_ = wakeUpCamera(url)
-	}
 
 	// The getMissURL request has a fallback to getP2PURL.
 	// But for known models we can save one request to the cloud.
@@ -394,11 +419,17 @@ func getVendorName(i byte) string {
 	return fmt.Sprintf("%d", i)
 }
 
-func wakeUpCamera(url *url.URL) error {
+// wakeUpCamera asks the cloud to wake the camera and returns the answer. The
+// stream is tried whatever it is, but it helps to explain a camera that stays
+// silent.
+func wakeUpCamera(url *url.URL) string {
 	const params = `{"id":1,"method":"wakeup","params":{"video":"1"}}`
 	did := url.Query().Get("did")
-	_, err := cloudUserRequest(url.User, "/home/rpc/"+did, params)
-	return err
+	res, err := cloudUserRequest(url.User, "/home/rpc/"+did, params)
+	if err != nil {
+		return strings.TrimPrefix(err.Error(), "xiaomi: ")
+	}
+	return "answered " + string(res[:min(len(res), 160)])
 }
 
 func apiXiaomi(w http.ResponseWriter, r *http.Request) {

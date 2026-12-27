@@ -28,7 +28,9 @@ func Dial(rawURL string) (*Producer, error) {
 	if err != nil {
 		// Some of the start commands may have been delivered already.
 		abort(client)
-		return nil, fmt.Errorf("xiaomi: start media: %w", err)
+		return nil, &StartError{
+			Err: fmt.Errorf("xiaomi: start media: %w", err), Messages: client.Messages(),
+		}
 	}
 
 	medias, err := probe(client)
@@ -36,7 +38,7 @@ func Dial(rawURL string) (*Producer, error) {
 		// StartMedia has already woken the camera; without a stop it would
 		// stay up after a failed probe.
 		abort(client)
-		return nil, err
+		return nil, &StartError{Err: err, Messages: client.Messages()}
 	}
 
 	c := &Producer{
@@ -54,6 +56,20 @@ func Dial(rawURL string) (*Producer, error) {
 	return c, nil
 }
 
+// StartError is a failed start, with what the gateway said in the meantime.
+type StartError struct {
+	Err      error
+	Messages string
+}
+
+func (e *StartError) Error() string {
+	return e.Err.Error()
+}
+
+func (e *StartError) Unwrap() error {
+	return e.Err
+}
+
 // abort stops the media and closes a client whose start failed. The deadline
 // of the failed step has usually expired by now, and an expired deadline fails
 // writes as well, so without a new one the stop would never leave this host.
@@ -66,6 +82,11 @@ func abort(client *Client) {
 type Producer struct {
 	core.Connection
 	client *Client
+}
+
+// Messages is what the gateway has said on its own since the login.
+func (c *Producer) Messages() string {
+	return c.client.Messages()
 }
 
 const codecXiaobaiPCMA = 1 // chuangmi.camera.xiaobai

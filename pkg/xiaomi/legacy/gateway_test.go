@@ -21,6 +21,7 @@ type fakeGateway struct {
 	login    bool     // answers the login
 	commands bool     // acknowledges commands
 	frames   [][]byte // sent in a loop after the first video start
+	message  string   // sent once, on the first video start
 
 	mu   sync.Mutex
 	seen []uint32
@@ -73,8 +74,20 @@ func (g *fakeGateway) serve() {
 			if g.commands {
 				g.send(addr, sessionMsg("\x00\x71", 24))
 			}
-			if cmd == cmdVideoStart && g.frames != nil {
-				g.once.Do(func() { go g.stream(addr) })
+			if cmd == cmdVideoStart {
+				g.once.Do(func() {
+					if g.message != "" {
+						msg := sessionMsg("\x00\x70", 24+4+len(g.message))
+						binary.LittleEndian.PutUint32(msg[52:], 0x0321)
+						copy(msg[56:], g.message)
+						g.send(addr, msg)
+						// Too short to carry a command; must be harmless.
+						g.send(addr, sessionMsg("\x00\x70", 26))
+					}
+					if g.frames != nil {
+						go g.stream(addr)
+					}
+				})
 			}
 		}
 	}
@@ -160,10 +173,15 @@ func TestDialCommandsIgnored(t *testing.T) {
 
 func TestDialNoMedia(t *testing.T) {
 	t.Parallel()
-	g := &fakeGateway{login: true, commands: true}
+	g := &fakeGateway{login: true, commands: true, message: `{"result":-1}`}
 	startGateway(t, "127.0.0.5", g)
 	_, err := Dial(gatewayURL(t, "127.0.0.5"))
 	require.ErrorContains(t, err, "xiaomi: no media: ")
+
+	var startErr *StartError
+	require.ErrorAs(t, err, &startErr)
+	require.Regexp(t, `^\+\d+\.\ds 0x0321 \{"result":-1\}$`, startErr.Messages)
+
 	// One stop precedes every start; the others have to follow the failure,
 	// or the camera would be left awake.
 	require.Greater(t, g.count(cmdVideoStop), 1)
@@ -187,10 +205,12 @@ func TestDialVideo(t *testing.T) {
 			"\x00\x00\x00\x01\x68\xce\x3c\x80" +
 			"\x00\x00\x00\x01\x65\x88\x84\x00\x10\x00\x00\x00"),
 	}}
+	g.message = "\x01\x00"
 	startGateway(t, "127.0.0.7", g)
 	prod, err := Dial(gatewayURL(t, "127.0.0.7"))
 	require.NoError(t, err)
 	require.Len(t, prod.Medias, 1)
+	require.Regexp(t, `^\+\d+\.\ds 0x0321 0100$`, prod.Messages())
 
 	stops := g.count(cmdVideoStop)
 	require.NoError(t, prod.Stop())

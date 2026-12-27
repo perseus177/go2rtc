@@ -1,10 +1,15 @@
 package legacy
 
 import (
+	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/tutk"
 	"github.com/AlexxIT/go2rtc/pkg/xiaomi/crypto"
@@ -62,6 +67,10 @@ func NewClient(rawURL string) (*Client, error) {
 		mac:   query.Get("mac"),
 	}
 
+	if model == ModelIMILABEC2 {
+		go c.readMessages()
+	}
+
 	return c, nil
 }
 
@@ -94,6 +103,56 @@ type Client struct {
 	key   []byte
 	model string
 	mac   string
+
+	messagesMu sync.Mutex
+	messages   []string
+}
+
+const (
+	maxMessages    = 16
+	maxMessageSize = 160
+)
+
+// readMessages keeps the commands the gateway sends on its own. Nothing depends
+// on them; they are there to find out why a camera behind it sent no video. It
+// ends together with the session.
+func (c *Client) readMessages() {
+	started := time.Now()
+	for {
+		ctrlType, data, err := c.ReadCommand()
+		if err != nil {
+			return
+		}
+		text := fmt.Sprintf(
+			"+%.1fs 0x%04x %s", time.Since(started).Seconds(), ctrlType, printable(data),
+		)
+		c.messagesMu.Lock()
+		if len(c.messages) < maxMessages {
+			c.messages = append(c.messages, text)
+		}
+		c.messagesMu.Unlock()
+	}
+}
+
+// Messages is what the gateway has said so far, with the time since the login.
+func (c *Client) Messages() string {
+	c.messagesMu.Lock()
+	defer c.messagesMu.Unlock()
+	return strings.Join(c.messages, ", ")
+}
+
+// printable is the data as text when it is text, and as hex otherwise.
+func printable(data []byte) string {
+	text := bytes.TrimRight(data, "\x00")
+	for _, b := range text {
+		if b < ' ' || b > '~' {
+			return hex.EncodeToString(data[:min(len(data), maxMessageSize/2)])
+		}
+	}
+	if len(text) == 0 && len(data) > 0 {
+		return hex.EncodeToString(data[:min(len(data), maxMessageSize/2)])
+	}
+	return string(text[:min(len(text), maxMessageSize)])
 }
 
 func (c *Client) Version() string {

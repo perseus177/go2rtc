@@ -163,11 +163,12 @@ func (s *Session16) SendFrameData(frameInfo, frameData []byte) []byte {
 }
 
 func (s *Session16) RecvIOCtrl() (ctrlType uint32, ctrlData []byte, err error) {
-	buf, ok := <-s.rawCmd
-	if !ok {
-		return 0, nil, io.EOF
+	for buf := range s.rawCmd {
+		if len(buf) >= 4 {
+			return binary.LittleEndian.Uint32(buf), buf[4:], nil
+		}
 	}
-	return binary.LittleEndian.Uint32(buf), buf[4:], nil
+	return 0, nil, io.EOF
 }
 
 func (s *Session16) RecvFrameData() (frameInfo, frameData []byte, err error) {
