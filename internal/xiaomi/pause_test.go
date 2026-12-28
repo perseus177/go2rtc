@@ -2,6 +2,8 @@ package xiaomi
 
 import (
 	"errors"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -94,7 +96,7 @@ func TestLimit(t *testing.T) {
 	// too early, in any quality
 	holdCamera(key, now)
 	require.EqualError(t, ask(low, 50*time.Second),
-		"xiaomi: the time limit for one viewing was reached, close the camera and open it again in 2m0s")
+		"xiaomi: the time limit for one viewing was reached, close the camera and open it again in 2m0s, or press Allow viewing")
 	require.Error(t, ask(camera, 2*time.Minute-time.Second))
 	require.NoError(t, ask(camera, 2*time.Minute+29*time.Second+time.Second))
 
@@ -103,6 +105,44 @@ func TestLimit(t *testing.T) {
 	notePause(low, nil, now)
 	notePause(low, &legacy.StartError{Err: errors.New("xiaomi: no media: EOF")}, now)
 	require.Error(t, ask(camera, time.Second))
+}
+
+func TestAllow(t *testing.T) {
+	const camera = "xiaomi://1:cn@192.168.1.2?did=9&mac=ABCD&model=chuangmi.gateway.ipc011"
+	const other = "xiaomi://1:cn@192.168.1.2?did=9&mac=ABCE&model=chuangmi.gateway.ipc011"
+
+	post := func(method, query string) (int, string) {
+		w := httptest.NewRecorder()
+		apiAllow(w, httptest.NewRequest(method, "/api/xiaomi/allow"+query, nil))
+		return w.Code, strings.TrimSpace(w.Body.String())
+	}
+
+	now := time.Now()
+	for _, url := range []string{camera, other} {
+		key, _, _ := pauseKey(url)
+		holdCamera(key, now)
+		require.Error(t, checkPause(url, now))
+	}
+
+	code, body := post("POST", "?mac=abcd")
+	require.Equal(t, 200, code)
+	require.JSONEq(t, `{"allowed":1}`, body)
+	require.NoError(t, checkPause(camera, now))
+	require.Error(t, checkPause(other, now)) // only the one that was asked for
+
+	// a camera that failed several times in a row can be tried at once as well
+	for i := 0; i < pauseAfter; i++ {
+		notePause(camera, &legacy.StartError{Err: errors.New("xiaomi: no media: EOF")}, now)
+	}
+	require.Error(t, checkPause(camera, now))
+	require.Equal(t, 1, allowCamera("ABCD"))
+	require.NoError(t, checkPause(camera, now))
+	require.Equal(t, 0, allowCamera("ABCD"))
+
+	code, _ = post("GET", "?mac=abcd")
+	require.Equal(t, 405, code)
+	code, _ = post("POST", "")
+	require.Equal(t, 400, code)
 }
 
 // Viewers left open never get the camera back, but whoever closes them waits

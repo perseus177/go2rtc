@@ -35,6 +35,7 @@ func initBattery(linger, max int) {
 	)
 
 	api.HandleFunc("api/xiaomi/stop", apiStop)
+	api.HandleFunc("api/xiaomi/allow", apiAllow)
 }
 
 // sameCamera matches every quality of the camera.
@@ -61,15 +62,35 @@ func stopOtherQualities(rawURL string) {
 	})
 }
 
-// apiStop ends all streams of one camera, whoever watches them.
-func apiStop(w http.ResponseWriter, r *http.Request) {
+// postedMac is the camera a request is about. Without one the request has been
+// answered already.
+func postedMac(w http.ResponseWriter, r *http.Request) string {
 	if r.Method != "POST" {
 		http.Error(w, "", http.StatusMethodNotAllowed)
-		return
+		return ""
 	}
 	mac := r.URL.Query().Get("mac")
 	if mac == "" {
 		http.Error(w, "mac is empty", http.StatusBadRequest)
+	}
+	return mac
+}
+
+// apiAllow lets one camera be opened again at once.
+func apiAllow(w http.ResponseWriter, r *http.Request) {
+	mac := postedMac(w, r)
+	if mac == "" {
+		return
+	}
+	n := allowCamera(mac)
+	log.Debug().Msgf("xiaomi: viewing allowed for mac=%s, %d pause(s) ended", url.QueryEscape(mac), n)
+	api.ResponseJSON(w, map[string]int{"allowed": n})
+}
+
+// apiStop ends all streams of one camera, whoever watches them.
+func apiStop(w http.ResponseWriter, r *http.Request) {
+	mac := postedMac(w, r)
+	if mac == "" {
 		return
 	}
 	n := streams.StopAll(sameCamera(mac))

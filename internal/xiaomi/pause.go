@@ -88,7 +88,7 @@ func checkPause(rawURL string, now time.Time) error {
 		state.last = now
 		state.quiet = min(max(state.quiet, limitQuietOpen, gap+limitQuietMore), limitQuietMax)
 		return fmt.Errorf(
-			"xiaomi: the time limit for one viewing was reached, close the camera and open it again in %s",
+			"xiaomi: the time limit for one viewing was reached, close the camera and open it again in %s, or press Allow viewing",
 			state.quiet.Round(time.Second),
 		)
 	}
@@ -107,6 +107,21 @@ func holdCamera(key string, now time.Time) {
 	defer pausesMu.Unlock()
 
 	pauses[key] = &pauseState{last: now, quiet: limitQuiet}
+}
+
+// allowCamera ends every pause of the camera, whatever the reason. Only a person
+// asks for this; a player that was left open does not.
+func allowCamera(mac string) (n int) {
+	pausesMu.Lock()
+	defer pausesMu.Unlock()
+
+	for key := range pauses {
+		if _, other, _ := strings.Cut(key, "/"); strings.EqualFold(other, mac) {
+			delete(pauses, key)
+			n++
+		}
+	}
+	return
 }
 
 // notePause counts the outcome of an attempt.
