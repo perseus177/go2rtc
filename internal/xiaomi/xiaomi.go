@@ -25,6 +25,10 @@ func Init() {
 	var v struct {
 		Cfg       map[string]string `yaml:"xiaomi"`
 		Passcodes map[string]string `yaml:"xiaomi_passcode"`
+		Battery   struct {
+			Linger int `yaml:"linger"`
+			Max    int `yaml:"max"`
+		} `yaml:"xiaomi_battery"`
 	}
 	app.LoadConfig(&v)
 
@@ -35,13 +39,17 @@ func Init() {
 
 	loadP2PCache()
 
+	initBattery(v.Battery.Linger, v.Battery.Max)
+
 	streams.HandleFunc("xiaomi", func(rawURL string) (core.Producer, error) {
 		started := time.Now()
 		if err := checkPause(rawURL, started); err != nil {
 			return nil, err
 		}
+		stopOtherQualities(rawURL)
 		prod, stage, wakeup, err := openCamera(rawURL)
-		logOpen(rawURL, stage, time.Since(started), wakeup, gatewayMessages(prod, err), err)
+		messages, steps := gatewayReport(prod, err)
+		logOpen(rawURL, stage, time.Since(started), wakeup, messages, steps, err)
 		notePause(rawURL, err, time.Now())
 		return prod, err
 	})
@@ -85,6 +93,10 @@ func openCamera(rawURL string) (prod core.Producer, stage, wakeup string, err er
 	log.Debug().Msgf("xiaomi: dial %s", rawURL)
 
 	prod, err = xiaomi.Dial(rawURL)
+	if err != nil && sleeps(u.Query().Get("model")) && gatewayBusy(err) {
+		log.Debug().Msgf("xiaomi: gateway busy (%s), trying once more", err)
+		prod, err = xiaomi.Dial(rawURL)
+	}
 	if err != nil {
 		if cached != nil {
 			// Could not even connect with them; they are no good.
@@ -103,31 +115,31 @@ func openCamera(rawURL string) (prod core.Producer, stage, wakeup string, err er
 	return prod, stageDevice, "", nil
 }
 
-// gatewayMessages is what the device said on its own while the camera was being
-// opened, whether that worked or not. A failure means little without knowing
-// what the same device says when all is well.
-func gatewayMessages(prod core.Producer, err error) string {
+// gatewayReport is what the device said on its own while the camera was being
+// opened, and how long each step took, whether it worked or not. A failure
+// means little without knowing what the same device does when all is well.
+func gatewayReport(prod core.Producer, err error) (messages, steps string) {
 	if err != nil {
 		var startErr *legacy.StartError
 		if errors.As(err, &startErr) {
-			return startErr.Messages
+			return startErr.Messages, startErr.Steps
 		}
-		return ""
+		return "", ""
 	}
 	if cached, ok := prod.(*cachedProducer); ok {
 		prod = cached.Producer
 	}
 	if lp, ok := prod.(*legacy.Producer); ok {
-		return lp.Messages()
+		return lp.Messages(), lp.Steps()
 	}
-	return ""
+	return "", ""
 }
 
 // logOpen writes one line per attempt to open a camera. The viewers can't be
 // relied on for that: RTSP logs a failure without saying which device it was,
 // WebRTC and MSE log theirs only at debug level. The format is read by the
 // Home Assistant integration.
-func logOpen(rawURL, stage string, took time.Duration, wakeup, messages string, err error) {
+func logOpen(rawURL, stage string, took time.Duration, wakeup, messages, steps string, err error) {
 	u, parseErr := url.Parse(rawURL)
 	if parseErr != nil {
 		return
@@ -137,14 +149,14 @@ func logOpen(rawURL, stage string, took time.Duration, wakeup, messages string, 
 
 	if err != nil {
 		log.Warn().Msgf(
-			"xiaomi: open failed did=%s mac=%s stage=%s after=%.1fs wakeup=%q messages=%q error=%q",
-			did, mac, stage, took.Seconds(), wakeup, messages, err.Error(),
+			"xiaomi: open failed did=%s mac=%s stage=%s after=%.1fs wakeup=%q messages=%q steps=%q error=%q",
+			did, mac, stage, took.Seconds(), wakeup, messages, steps, err.Error(),
 		)
 		return
 	}
 	log.Debug().Msgf(
-		"xiaomi: opened did=%s mac=%s after=%.1fs wakeup=%q messages=%q",
-		did, mac, took.Seconds(), wakeup, messages,
+		"xiaomi: opened did=%s mac=%s after=%.1fs wakeup=%q messages=%q steps=%q",
+		did, mac, took.Seconds(), wakeup, messages, steps,
 	)
 }
 

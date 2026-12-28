@@ -26,7 +26,8 @@ func Dial(host, uid, username, password string) (*Conn, error) {
 
 	sid := GenSessionID()
 
-	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	started := time.Now()
+	_ = c.SetDeadline(started.Add(5 * time.Second))
 
 	if addr.Port != 10001 {
 		err = c.connectDirect(uid, sid)
@@ -44,10 +45,15 @@ func Dial(host, uid, username, password string) (*Conn, error) {
 		c.session = NewSession16(c, sid)
 	}
 
+	// A slow connect must not leave the login without its time.
+	c.ConnectTime = time.Since(started)
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+
 	if err = c.clientStart(username, password); err != nil {
 		_ = c.Close()
 		return nil, fmt.Errorf("tutk: login: %w", err)
 	}
+	c.LoginTime = time.Since(started) - c.ConnectTime
 
 	go c.worker()
 
@@ -63,6 +69,9 @@ type Conn struct {
 	err    error
 	cmdMu  sync.Mutex
 	cmdAck func()
+
+	// How long it took to get here.
+	ConnectTime, LoginTime time.Duration
 }
 
 // Read overwrite net.Conn

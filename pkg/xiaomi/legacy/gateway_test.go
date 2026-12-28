@@ -183,6 +183,7 @@ func TestDialNoMedia(t *testing.T) {
 	var startErr *StartError
 	require.ErrorAs(t, err, &startErr)
 	require.Regexp(t, `^\+\d+\.\ds 0x0321 \{"result":-1\}$`, startErr.Messages)
+	require.Contains(t, startErr.Steps, "video 30.")
 
 	// One stop precedes every start; the others have to follow the failure,
 	// or the camera would be left awake.
@@ -217,6 +218,7 @@ func TestDialVideo(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, prod.Medias, 1)
 	require.Regexp(t, `^\+\d+\.\ds 0x0321 0100$`, prod.Messages())
+	require.Regexp(t, `^connect 0\.\ds, login 0\.\ds, start 0\.\ds, video 3\.\ds$`, prod.Steps())
 
 	media := prod.Medias[0]
 	track, err := prod.GetTrack(media, media.Codecs[0])

@@ -34,6 +34,9 @@ type Producer struct {
 	state    state
 	mu       sync.Mutex
 	workerID int
+
+	startedAt time.Time
+	idleAt    time.Time // since when nobody has been watching
 }
 
 const SourceTemplate = "{input}"
@@ -145,9 +148,12 @@ func (p *Producer) start() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	p.idleAt = time.Time{}
+
 	if p.state != stateTracks {
 		return
 	}
+	p.startedAt = time.Now()
 
 	log.Debug().Msgf("[streams] start producer url=%s", p.url)
 
@@ -242,7 +248,22 @@ func (p *Producer) reconnect(workerID, retry int) {
 	go p.worker(conn, workerID)
 }
 
-func (p *Producer) stop() {
+// watched is true while somebody takes or sends media.
+func (p *Producer) watched() bool {
+	for _, track := range p.receivers {
+		if len(track.Senders()) > 0 {
+			return true
+		}
+	}
+	for _, track := range p.senders {
+		if len(track.Senders()) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Producer) stop() (running bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -255,6 +276,7 @@ func (p *Producer) stop() {
 		return
 	case stateStart:
 		p.workerID++
+		running = true
 	}
 
 	log.Debug().Msgf("[streams] stop producer url=%s", p.url)
@@ -269,4 +291,6 @@ func (p *Producer) stop() {
 	p.state = stateNone
 	p.receivers = nil
 	p.senders = nil
+	p.idleAt = time.Time{}
+	return
 }

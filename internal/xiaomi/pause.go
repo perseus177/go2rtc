@@ -28,6 +28,7 @@ type pauseState struct {
 	failures int
 	last     time.Time
 	until    time.Time
+	reason   string
 }
 
 var (
@@ -60,9 +61,16 @@ func checkPause(rawURL string, now time.Time) error {
 		return nil
 	}
 	return fmt.Errorf(
-		"xiaomi: no video from the camera %d times in a row, next attempt in %s",
-		state.failures, state.until.Sub(now).Round(time.Second),
+		"xiaomi: %s, next attempt in %s", state.reason, state.until.Sub(now).Round(time.Second),
 	)
+}
+
+// setPause leaves the camera alone until then.
+func setPause(key string, until time.Time, reason string) {
+	pausesMu.Lock()
+	defer pausesMu.Unlock()
+
+	pauses[key] = &pauseState{until: until, reason: reason}
 }
 
 // notePause counts the outcome of an attempt.
@@ -103,6 +111,7 @@ func notePause(rawURL string, err error, now time.Time) {
 	}
 	pause = min(pause, pauseMax)
 	state.until = now.Add(pause)
+	state.reason = fmt.Sprintf("no video from the camera %d times in a row", state.failures)
 
 	// The format is read by the Home Assistant integration.
 	log.Debug().Msgf(

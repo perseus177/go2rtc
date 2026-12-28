@@ -65,3 +65,28 @@ func TestPause(t *testing.T) {
 	}
 	require.NoError(t, checkPause(wired, now))
 }
+
+func TestSameCamera(t *testing.T) {
+	const camera = "xiaomi://1:cn@192.168.1.2?did=1&mac=AABB&model=chuangmi.gateway.ipc011&subtype=1"
+
+	require.True(t, sameCamera("aabb")(camera))
+	require.False(t, sameCamera("CCDD")(camera))
+	require.False(t, sameCamera("")("rtsp://192.168.1.3/stream"))
+	require.False(t, sameCamera("")("xiaomi://1:cn@192.168.1.3?did=2&model=chuangmi.camera.v2"))
+}
+
+func TestLimitPause(t *testing.T) {
+	const camera = "xiaomi://1:cn@192.168.1.2?did=9&mac=EE&model=chuangmi.gateway.ipc011"
+
+	now := time.Now()
+	key, _, _ := pauseKey(camera)
+	setPause(key, now.Add(limitPause), "limit")
+	require.EqualError(t, checkPause(camera, now), "xiaomi: limit, next attempt in 1m0s")
+	require.NoError(t, checkPause(camera, now.Add(limitPause)))
+}
+
+func TestGatewayBusy(t *testing.T) {
+	require.True(t, gatewayBusy(errors.New("tutk: connect: i/o timeout")))
+	require.True(t, gatewayBusy(errors.New("tutk: login: i/o timeout")))
+	require.False(t, gatewayBusy(errors.New("xiaomi: no media: EOF")))
+}

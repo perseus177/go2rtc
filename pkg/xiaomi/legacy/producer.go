@@ -24,21 +24,27 @@ func Dial(rawURL string) (*Producer, error) {
 	u, _ := url.Parse(rawURL)
 	query := u.Query()
 
+	started := time.Now()
 	err = client.StartMedia(query.Get("subtype"), "")
+	client.step("start", time.Since(started))
 	if err != nil {
 		// Some of the start commands may have been delivered already.
 		abort(client)
 		return nil, &StartError{
-			Err: fmt.Errorf("xiaomi: start media: %w", err), Messages: client.Messages(),
+			Err:      fmt.Errorf("xiaomi: start media: %w", err),
+			Messages: client.Messages(),
+			Steps:    client.steps,
 		}
 	}
 
+	started = time.Now()
 	medias, err := probe(client)
+	client.step("video", time.Since(started))
 	if err != nil {
 		// StartMedia has already woken the camera; without a stop it would
 		// stay up after a failed probe.
 		abort(client)
-		return nil, &StartError{Err: err, Messages: client.Messages()}
+		return nil, &StartError{Err: err, Messages: client.Messages(), Steps: client.steps}
 	}
 
 	c := &Producer{
@@ -56,10 +62,12 @@ func Dial(rawURL string) (*Producer, error) {
 	return c, nil
 }
 
-// StartError is a failed start, with what the gateway said in the meantime.
+// StartError is a failed start, with what the gateway said in the meantime and
+// how long each step took.
 type StartError struct {
 	Err      error
 	Messages string
+	Steps    string
 }
 
 func (e *StartError) Error() string {
@@ -87,6 +95,11 @@ type Producer struct {
 // Messages is what the gateway has said on its own since the login.
 func (c *Producer) Messages() string {
 	return c.client.Messages()
+}
+
+// Steps says how long each step of opening the camera took.
+func (c *Producer) Steps() string {
+	return c.client.steps
 }
 
 const codecXiaobaiPCMA = 1 // chuangmi.camera.xiaobai

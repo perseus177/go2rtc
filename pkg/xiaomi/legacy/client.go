@@ -67,6 +67,9 @@ func NewClient(rawURL string) (*Client, error) {
 		mac:   query.Get("mac"),
 	}
 
+	c.step("connect", conn.ConnectTime)
+	c.step("login", conn.LoginTime)
+
 	if model == ModelIMILABEC2 {
 		go c.readMessages()
 	}
@@ -106,12 +109,22 @@ type Client struct {
 
 	messagesMu sync.Mutex
 	messages   []string
+
+	steps string
 }
 
 const (
 	maxMessages    = 16
 	maxMessageSize = 160
 )
+
+// step notes how long one step of opening the camera took.
+func (c *Client) step(name string, took time.Duration) {
+	if c.steps != "" {
+		c.steps += ", "
+	}
+	c.steps += fmt.Sprintf("%s %.1fs", name, took.Seconds())
+}
 
 // readMessages keeps the commands the gateway sends on its own. Nothing depends
 // on them; they are there to find out why a camera behind it sent no video. It
