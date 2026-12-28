@@ -207,12 +207,16 @@ func (c *Producer) Start() error {
 
 		switch codec := hdr[0]; codec {
 		case tutk.CodecH264, tutk.CodecH265:
+			avcc := annexb.EncodeToAVCC(payload)
+			if len(avcc) < 5 {
+				continue // no picture inside, and nobody down the line expects that
+			}
 			pkt = &core.Packet{
 				Header: rtp.Header{
 					SequenceNumber: videoSeq,
 					Timestamp:      core.Now90000(),
 				},
-				Payload: annexb.EncodeToAVCC(payload),
+				Payload: avcc,
 			}
 			videoSeq++
 

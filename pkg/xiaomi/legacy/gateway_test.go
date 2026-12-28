@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AlexxIT/go2rtc/pkg/core"
+	"github.com/AlexxIT/go2rtc/pkg/h264"
 	"github.com/AlexxIT/go2rtc/pkg/tutk"
 	"github.com/AlexxIT/go2rtc/pkg/xiaomi/crypto"
 	"github.com/stretchr/testify/require"
@@ -204,6 +206,10 @@ func TestDialVideo(t *testing.T) {
 		[]byte("\x00\x00\x00\x01\x67\x42\xc0\x1f\x95\xa0\x14\x01\x6e\x40" +
 			"\x00\x00\x00\x01\x68\xce\x3c\x80" +
 			"\x00\x00\x00\x01\x65\x88\x84\x00\x10\x00\x00\x00"),
+		// None of these may stop the stream, let alone the process.
+		{},
+		[]byte("\x00\x00\x00\x01\x09\x10"),
+		[]byte("12345678\x01\xff\xff\xff\x00\xff\xff\xff\x00damaged"),
 	}}
 	g.message = "\x01\x00"
 	startGateway(t, "127.0.0.7", g)
@@ -211,6 +217,20 @@ func TestDialVideo(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, prod.Medias, 1)
 	require.Regexp(t, `^\+\d+\.\ds 0x0321 0100$`, prod.Messages())
+
+	media := prod.Medias[0]
+	track, err := prod.GetTrack(media, media.Codecs[0])
+	require.NoError(t, err)
+	// What the RTSP and WebRTC outputs do first; it used to panic here.
+	track.Input = h264.RepairAVCC(track.Codec, func(packet *core.Packet) {})
+
+	done := make(chan error, 1)
+	go func() { done <- prod.Start() }()
+	select {
+	case err = <-done:
+		t.Fatalf("the stream ended: %v", err)
+	case <-time.After(2 * time.Second):
+	}
 
 	stops := g.count(cmdVideoStop)
 	require.NoError(t, prod.Stop())

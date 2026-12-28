@@ -160,9 +160,11 @@ func (c *Client) Version() string {
 }
 
 func (c *Client) ReadPacket() (hdr, payload []byte, err error) {
-	hdr, payload, err = c.Conn.ReadPacket()
-	if err != nil {
-		return
+	for len(hdr) == 0 {
+		hdr, payload, err = c.Conn.ReadPacket()
+		if err != nil {
+			return
+		}
 	}
 	if c.key != nil {
 		if (c.model == ModelAqaraG2 && hdr[0] == tutk.CodecH265) ||
@@ -341,6 +343,9 @@ func DecodeVideo(data, key []byte) ([]byte, error) {
 	i1 := binary.LittleEndian.Uint32(data[9:])
 	i2 := binary.LittleEndian.Uint32(data[13:])
 	data = data[17:]
+	if uint64(i1)+uint64(i2) > uint64(len(data)) {
+		return nil, nil // damaged packet, not worth losing the stream
+	}
 	src := data[i1 : i1+i2]
 
 	for i := 32; i+16 < len(src); i += 160 {

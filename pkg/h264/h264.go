@@ -20,6 +20,9 @@ const (
 )
 
 func NALUType(b []byte) byte {
+	if len(b) < 5 {
+		return 0 // empty packet
+	}
 	return b[4] & 0x1F
 }
 

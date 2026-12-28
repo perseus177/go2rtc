@@ -37,8 +37,12 @@ func Init() {
 
 	streams.HandleFunc("xiaomi", func(rawURL string) (core.Producer, error) {
 		started := time.Now()
+		if err := checkPause(rawURL, started); err != nil {
+			return nil, err
+		}
 		prod, stage, wakeup, err := openCamera(rawURL)
 		logOpen(rawURL, stage, time.Since(started), wakeup, gatewayMessages(prod, err), err)
+		notePause(rawURL, err, time.Now())
 		return prod, err
 	})
 
@@ -421,6 +425,14 @@ func getVendorName(i byte) string {
 	return fmt.Sprintf("%d", i)
 }
 
+// sleeps is true for cameras that run on a battery.
+//
+// It is not known which models need to be awakened.
+// Probably all the doorbells and all the battery cameras.
+func sleeps(model string) bool {
+	return strings.Contains(model, ".cateye.") || strings.Contains(model, ".gateway.")
+}
+
 // wakeUpCamera asks the cloud to wake the camera, for the models that sleep, and
 // sends the answer to the returned channel.
 //
@@ -432,9 +444,7 @@ func wakeUpCamera(u *url.URL) <-chan string {
 	query := u.Query()
 	did, mac, model := query.Get("did"), query.Get("mac"), query.Get("model")
 
-	// It is not known which models need to be awakened.
-	// Probably all the doorbells and all the battery cameras.
-	if !strings.Contains(model, ".cateye.") && !strings.Contains(model, ".gateway.") {
+	if !sleeps(model) {
 		return nil
 	}
 
