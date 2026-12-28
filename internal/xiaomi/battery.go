@@ -10,10 +10,6 @@ import (
 	"github.com/AlexxIT/go2rtc/internal/streams"
 )
 
-// After the time limit the camera is left alone this long, or a player that
-// reconnects by itself would simply start the next round.
-const limitPause = time.Minute
-
 // initBattery applies the limits from the config (seconds, 0 is off) to the
 // cameras that sleep, and to no other source.
 func initBattery(linger, max int) {
@@ -31,7 +27,7 @@ func initBattery(linger, max int) {
 		},
 		func(rawURL string) {
 			key, did, mac := pauseKey(rawURL)
-			setPause(key, time.Now().Add(limitPause), "the time limit for one viewing was reached")
+			holdCamera(key, time.Now())
 
 			// The format is read by the Home Assistant integration.
 			log.Info().Msgf("xiaomi: limit did=%s mac=%s after=%.0fs", did, mac, battery.Max.Seconds())

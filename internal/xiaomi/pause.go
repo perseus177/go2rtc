@@ -24,11 +24,25 @@ const (
 	pauseForget = 15 * time.Minute // failures this far apart are not in a row
 )
 
+// After the time limit the camera stays off until its viewers have let go. One
+// that was left open asks again by itself, forever, and would otherwise start
+// one round after the other. Players ask less and less often (go2rtc up to every
+// minute, Home Assistant 10 seconds later every time), so the silence that
+// counts as letting go has to be longer than the last gap.
+const (
+	limitQuiet     = time.Minute     // when nobody has asked at all since the limit
+	limitQuietOpen = 2 * time.Minute // when somebody has
+	limitQuietMore = 30 * time.Second
+	limitQuietMax  = 5 * time.Minute
+)
+
 type pauseState struct {
 	failures int
 	last     time.Time
 	until    time.Time
 	reason   string
+
+	quiet time.Duration // set after the time limit: opens after this much silence
 }
 
 var (
@@ -51,13 +65,35 @@ func pauseKey(rawURL string) (key, did, mac string) {
 
 // checkPause returns an error while the camera is left alone.
 func checkPause(rawURL string, now time.Time) error {
-	key, _, _ := pauseKey(rawURL)
+	key, did, mac := pauseKey(rawURL)
 
 	pausesMu.Lock()
 	defer pausesMu.Unlock()
 
 	state := pauses[key]
-	if state == nil || !now.Before(state.until) {
+	if state == nil {
+		return nil
+	}
+
+	if state.quiet > 0 {
+		gap := now.Sub(state.last)
+		if gap >= state.quiet {
+			delete(pauses, key)
+			return nil
+		}
+		if state.quiet == limitQuiet {
+			// The format is read by the Home Assistant integration.
+			log.Info().Msgf("xiaomi: hold did=%s mac=%s quiet=%.0fs", did, mac, limitQuietOpen.Seconds())
+		}
+		state.last = now
+		state.quiet = min(max(state.quiet, limitQuietOpen, gap+limitQuietMore), limitQuietMax)
+		return fmt.Errorf(
+			"xiaomi: the time limit for one viewing was reached, close the camera and open it again in %s",
+			state.quiet.Round(time.Second),
+		)
+	}
+
+	if !now.Before(state.until) {
 		return nil
 	}
 	return fmt.Errorf(
@@ -65,12 +101,12 @@ func checkPause(rawURL string, now time.Time) error {
 	)
 }
 
-// setPause leaves the camera alone until then.
-func setPause(key string, until time.Time, reason string) {
+// holdCamera keeps the camera off until its viewers have let go.
+func holdCamera(key string, now time.Time) {
 	pausesMu.Lock()
 	defer pausesMu.Unlock()
 
-	pauses[key] = &pauseState{until: until, reason: reason}
+	pauses[key] = &pauseState{last: now, quiet: limitQuiet}
 }
 
 // notePause counts the outcome of an attempt.
@@ -82,6 +118,10 @@ func notePause(rawURL string, err error, now time.Time) {
 
 	pausesMu.Lock()
 	defer pausesMu.Unlock()
+
+	if state := pauses[key]; state != nil && state.quiet > 0 {
+		return // the limit was reached while this attempt was under way
+	}
 
 	if err == nil {
 		delete(pauses, key)

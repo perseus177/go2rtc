@@ -75,14 +75,79 @@ func TestSameCamera(t *testing.T) {
 	require.False(t, sameCamera("")("xiaomi://1:cn@192.168.1.3?did=2&model=chuangmi.camera.v2"))
 }
 
-func TestLimitPause(t *testing.T) {
+func TestLimit(t *testing.T) {
 	const camera = "xiaomi://1:cn@192.168.1.2?did=9&mac=EE&model=chuangmi.gateway.ipc011"
+	const low = camera + "&subtype=1"
 
-	now := time.Now()
 	key, _, _ := pauseKey(camera)
-	setPause(key, now.Add(limitPause), "limit")
-	require.EqualError(t, checkPause(camera, now), "xiaomi: limit, next attempt in 1m0s")
-	require.NoError(t, checkPause(camera, now.Add(limitPause)))
+	now := time.Now()
+	ask := func(url string, after time.Duration) error {
+		now = now.Add(after)
+		return checkPause(url, now)
+	}
+
+	// everybody left at the limit: a minute later it can be opened again
+	holdCamera(key, now)
+	require.NoError(t, ask(camera, time.Minute))
+	require.NoError(t, ask(camera, 0))
+
+	// too early, in any quality
+	holdCamera(key, now)
+	require.EqualError(t, ask(low, 50*time.Second),
+		"xiaomi: the time limit for one viewing was reached, close the camera and open it again in 2m0s")
+	require.Error(t, ask(camera, 2*time.Minute-time.Second))
+	require.NoError(t, ask(camera, 2*time.Minute+29*time.Second+time.Second))
+
+	// an attempt that was under way does not lift it, whatever its outcome
+	holdCamera(key, now)
+	notePause(low, nil, now)
+	notePause(low, &legacy.StartError{Err: errors.New("xiaomi: no media: EOF")}, now)
+	require.Error(t, ask(camera, time.Second))
+}
+
+// Viewers left open never get the camera back, but whoever closes them waits
+// five minutes at most.
+func TestLimitViewerLeftOpen(t *testing.T) {
+	const camera = "xiaomi://1:cn@192.168.1.2?did=9&mac=FF&model=chuangmi.gateway.ipc011"
+	key, _, _ := pauseKey(camera)
+
+	viewers := map[string]func(try int) time.Duration{
+		"card": func(int) time.Duration { return 15 * time.Second },
+		"go2rtc": func(try int) time.Duration {
+			switch {
+			case try < 5:
+				return time.Second
+			case try < 10:
+				return 5 * time.Second
+			case try < 20:
+				return 10 * time.Second
+			}
+			return time.Minute
+		},
+	}
+	for name, wait := range viewers {
+		now := time.Now()
+		holdCamera(key, now)
+		for try := 0; try < 1000; try++ {
+			now = now.Add(wait(try))
+			require.Error(t, checkPause(camera, now), "%s, try %d", name, try)
+		}
+		require.NoError(t, checkPause(camera, now.Add(limitQuietOpen)), name)
+	}
+
+	// Home Assistant waits 10 seconds longer every time, without an end
+	now := time.Now()
+	holdCamera(key, now)
+	started, wait := now, time.Duration(0)
+	for {
+		wait += 10 * time.Second
+		now = now.Add(wait)
+		if checkPause(camera, now) == nil {
+			break
+		}
+	}
+	require.Equal(t, limitQuietMax, wait)
+	require.Greater(t, now.Sub(started), time.Hour)
 }
 
 func TestGatewayBusy(t *testing.T) {

@@ -15,8 +15,8 @@ type Battery struct {
 	// without this the camera would be stopped and started again in between.
 	Linger time.Duration
 	// Max ends the stream for everybody after this long. A viewer can't be
-	// trusted to leave: a WebRTC page put in the background on a phone goes on
-	// receiving, with its scripts frozen, for as long as the phone is on.
+	// trusted to leave: one was seen to go on receiving for more than an hour
+	// after its page had hidden the picture.
 	Max time.Duration
 }
 
