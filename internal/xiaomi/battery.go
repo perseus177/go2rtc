@@ -36,15 +36,21 @@ func initBattery(linger, max int) {
 			// The format is read by the Home Assistant integration.
 			log.Info().Msgf("xiaomi: limit did=%s mac=%s after=%.0fs", did, mac, battery.Max.Seconds())
 
-			if standIn := newStandIn(rawURL); standIn != nil {
-				return standIn
-			}
-			return nil
+			return insteadOf(rawURL, standInLimit)
 		},
 	)
 
 	api.HandleFunc("api/xiaomi/stop", apiStop)
 	api.HandleFunc("api/xiaomi/allow", apiAllow)
+}
+
+// insteadOf is newStandIn for the streams package, which can't tell a nil *standIn
+// from a real one.
+func insteadOf(rawURL, why string) streams.StandIn {
+	if standIn := newStandIn(rawURL, why); standIn != nil {
+		return standIn
+	}
+	return nil
 }
 
 // sameCamera matches every quality of the camera.
@@ -103,8 +109,8 @@ func apiAllow(w http.ResponseWriter, r *http.Request) {
 	api.ResponseJSON(w, map[string]int{"allowed": allowed, "renewed": renewed})
 }
 
-// apiStop ends all streams of one camera, whoever watches them. With
-// keep=players it leaves external players alone.
+// apiStop stops one camera, whoever watches it. The viewers are told so. With
+// keep=players the camera goes on for external players, if there are any.
 func apiStop(w http.ResponseWriter, r *http.Request) {
 	mac := postedMac(w, r)
 	if mac == "" {
@@ -114,7 +120,9 @@ func apiStop(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("keep") == "players" {
 		keep = externalPlayer
 	}
-	stopped, kept := streams.StopAll(sameCamera(mac), keep)
+	stopped, kept := streams.StopAll(sameCamera(mac), keep, func(rawURL string) streams.StandIn {
+		return insteadOf(rawURL, standInStopped)
+	})
 	log.Debug().Msgf(
 		"xiaomi: stop requested for mac=%s, %d stream(s) ended, %d player(s) kept",
 		url.QueryEscape(mac), stopped, kept,

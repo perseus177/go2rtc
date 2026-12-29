@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -37,6 +38,11 @@ type Producer struct {
 
 	startedAt time.Time
 	idleAt    time.Time // since when nobody has been watching
+
+	// These can be used while the lock is held for dialling.
+	standing atomic.Bool             // conn is a StandIn
+	resuming atomic.Int32            // see Resume
+	stopping atomic.Pointer[StandIn] // see standBy
 }
 
 const SourceTemplate = "{input}"
@@ -62,12 +68,14 @@ func (p *Producer) Dial() error {
 	defer p.mu.Unlock()
 
 	if p.state == stateNone {
+		p.stopping.Store(nil) // that was about an earlier attempt
 		conn, err := GetProducer(p.url)
 		if err != nil {
 			return err
 		}
 
 		p.conn = conn
+		p.standing.Store(p.standIn() != nil)
 		p.state = stateMedias
 	}
 
@@ -165,6 +173,8 @@ func (p *Producer) start() {
 	p.workerID++
 
 	go p.worker(p.conn, p.workerID)
+
+	p.standByIfAsked()
 }
 
 func (p *Producer) worker(conn core.Producer, workerID int) {
@@ -198,6 +208,10 @@ func (p *Producer) reconnect(workerID, retry int) {
 	if err != nil {
 		log.Debug().Msgf("[streams] producer=%s", err)
 
+		if p.standByIfAsked() {
+			return
+		}
+
 		timeout := time.Minute
 		if retry < 5 {
 			timeout = time.Second
@@ -217,6 +231,8 @@ func (p *Producer) reconnect(workerID, retry int) {
 	_ = p.replace(conn)
 
 	go p.worker(conn, workerID)
+
+	p.standByIfAsked()
 }
 
 // replace moves everybody over to another connection, and ends the previous one.
@@ -256,6 +272,7 @@ func (p *Producer) replace(conn core.Producer) error {
 	// swap connections
 	previous := p.conn
 	p.conn = conn
+	p.standing.Store(p.standIn() != nil)
 	// stop previous connection after moving tracks (fix ghost exec/ffmpeg)
 	return previous.Stop()
 }
@@ -306,6 +323,7 @@ func (p *Producer) stop() (running bool) {
 			log.Warn().Err(err).Msg("[streams] stop producer failed")
 		}
 		p.conn = nil
+		p.standing.Store(false)
 	}
 
 	p.state = stateNone

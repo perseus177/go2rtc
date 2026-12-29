@@ -50,7 +50,7 @@ func Init() {
 		if err := checkPause(rawURL, started); err != nil {
 			var limit *limitError
 			if errors.As(err, &limit) {
-				if standIn := newStandIn(rawURL); standIn != nil {
+				if standIn := newStandIn(rawURL, standInLimit); standIn != nil {
 					return standIn, nil
 				}
 			}

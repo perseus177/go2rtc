@@ -1,6 +1,7 @@
 package streams
 
 import (
+	"slices"
 	"sync"
 	"time"
 
@@ -25,9 +26,20 @@ type Battery struct {
 // picture, as if nothing had happened.
 type StandIn interface {
 	core.Producer
+	// Say changes what the viewers are told.
+	Say(news StandInNews)
 	// Left is called when the last viewer has gone, with how long it was shown.
 	Left(shown time.Duration)
 }
+
+// StandInNews is what there is to say about the source.
+type StandInNews int32
+
+const (
+	StandInOff      StandInNews = iota // it does not run, as from the beginning
+	StandInStarting                    // it is being opened again
+	StandInFailed                      // that did not work
+)
 
 var (
 	batteryOf func(url string) Battery
@@ -179,22 +191,28 @@ func (p *Producer) standIn() StandIn {
 	return standIn
 }
 
-// standsIn is true while the viewers get a stand-in.
-func (p *Producer) standsIn() bool {
+// standBy ends the source, but not its viewers: they get the stand-in. A source
+// that is being opened ends as soon as it is open. It returns false when a viewer
+// would be left without a picture or sound.
+func (p *Producer) standBy(standIn StandIn) bool {
 	if !p.lockUnlessDialling() {
-		return false
+		p.stopping.Store(&standIn)
+		return true
 	}
 	defer p.mu.Unlock()
 
-	return p.state == stateStart && p.standIn() != nil
+	return p.tryStandBy(standIn)
 }
 
-// standBy ends the source, but not its viewers: they get the stand-in. It returns
-// false when that would leave one of them without a picture or sound.
-func (p *Producer) standBy(standIn StandIn) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+// standByIfAsked is for a source that has just been dialled, see standBy. The lock
+// must be held.
+func (p *Producer) standByIfAsked() bool {
+	standIn := p.stopping.Swap(nil)
+	return standIn != nil && p.tryStandBy(*standIn)
+}
 
+// tryStandBy is standBy with the lock held.
+func (p *Producer) tryStandBy(standIn StandIn) bool {
 	if p.state != stateStart || !p.watched() || len(p.senders) > 0 {
 		return false
 	}
@@ -231,13 +249,30 @@ func (p *Producer) swap(conn core.Producer) {
 	go p.worker(conn, p.workerID)
 }
 
+const (
+	resumeNone int32 = iota
+	resumeWanted
+	resumeDropped // the source has been stopped again meanwhile
+)
+
 // Resume opens matching sources again whose viewers have been given a stand-in,
 // and returns how many there are. The viewers keep the stand-in until then.
 func Resume(match func(url string) bool) (n int) {
 	for _, stream := range allStreams() {
 		for _, prod := range stream.producers {
-			if match(prod.url) && prod.standsIn() {
-				n++
+			if !match(prod.url) {
+				continue
+			}
+			if prod.stopping.Swap(nil) != nil {
+				n++ // still being opened, and may go on now
+				continue
+			}
+			if !prod.standing.Load() {
+				continue
+			}
+			n++
+			if !prod.resuming.CompareAndSwap(resumeDropped, resumeWanted) &&
+				prod.resuming.CompareAndSwap(resumeNone, resumeWanted) {
 				go prod.resume()
 			}
 		}
@@ -251,17 +286,29 @@ func (p *Producer) resume() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.state != stateStart || p.standIn() == nil {
+	standIn := p.standIn()
+	if p.state != stateStart || standIn == nil {
+		p.resuming.Store(resumeNone)
 		return
 	}
 
+	standIn.Say(StandInStarting)
 	conn, err := GetProducer(p.url)
+	wanted := p.resuming.Swap(resumeNone) == resumeWanted
 	if err != nil {
 		log.Debug().Msgf("[streams] resume: %s", err)
+		if wanted {
+			standIn.Say(StandInFailed)
+		} else {
+			standIn.Say(StandInOff)
+		}
 		return
 	}
-	if _, ok := conn.(StandIn); ok {
-		_ = conn.Stop()
+	if _, refused := conn.(StandIn); refused || !wanted {
+		if err = conn.Stop(); err != nil {
+			log.Warn().Err(err).Msg("[streams] stop producer failed")
+		}
+		standIn.Say(StandInOff)
 		return
 	}
 
@@ -269,18 +316,31 @@ func (p *Producer) resume() {
 	p.swap(conn)
 }
 
-// StopAll ends all streams with a matching source, and returns how many of them
-// were running. Viewers for whom keep is true may go on, and their source with
-// them; kept is how many there were. A nil keep spares nobody.
+// StopAll ends all matching sources, and returns how many of them were running.
+// Viewers for whom keep is true may go on, and their source with them; kept is
+// how many there were. A nil keep spares nobody.
 //
-// Viewers of a stand-in are left alone: the source has stopped already. A browser
-// takes several seconds to find out that it has been disconnected, and somebody
-// who opens the source again meanwhile would have to wait for that.
-func StopAll(match func(url string) bool, keep func(cons core.Consumer) bool) (stopped, kept int) {
+// The viewers get what standIn returns. A browser takes several seconds to find
+// out that it has been disconnected, and somebody who opens the source again
+// meanwhile would have to wait for that. With nil they are disconnected.
+func StopAll(
+	match func(url string) bool, keep func(cons core.Consumer) bool, standIn func(url string) StandIn,
+) (stopped, kept int) {
 	for _, stream := range allStreams() {
 		for _, prod := range stream.producers {
-			if !match(prod.url) || prod.standsIn() {
+			if !match(prod.url) {
 				continue
+			}
+			if prod.standing.Load() {
+				// Stopped already. If it is being opened again, that is off.
+				prod.resuming.CompareAndSwap(resumeWanted, resumeDropped)
+				continue
+			}
+			if standIn != nil && !stream.keeps(keep) {
+				if conn := standIn(prod.url); conn != nil && prod.standBy(conn) {
+					stopped++
+					break
+				}
 			}
 			running, staying := stream.Stop(keep)
 			if running {
@@ -291,6 +351,17 @@ func StopAll(match func(url string) bool, keep func(cons core.Consumer) bool) (s
 		}
 	}
 	return
+}
+
+// keeps is true if there are viewers for whom keep is.
+func (s *Stream) keeps(keep func(cons core.Consumer) bool) bool {
+	if keep == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return slices.ContainsFunc(s.consumers, keep)
 }
 
 // Stop ends the stream for its viewers, the source first. Those for whom keep is

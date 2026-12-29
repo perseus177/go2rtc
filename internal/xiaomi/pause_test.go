@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AlexxIT/go2rtc/internal/streams"
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/h264"
 	"github.com/AlexxIT/go2rtc/pkg/rtsp"
@@ -251,35 +252,41 @@ func TestStandIn(t *testing.T) {
 	const camera = "xiaomi://1:cn@192.168.1.2?did=9&mac=AF&model=chuangmi.gateway.ipc011"
 	defer func() { standInLanguage = "en" }()
 
-	pictures := map[string]bool{}
-	for _, language := range []string{"en", "sk"} {
+	seen := map[string]bool{}
+	for _, standInLanguage = range []string{"en", "sk"} {
 		for subtype, height := range map[string]uint16{"0": 1080, "1": 720, "2": 1080} {
-			standInLanguage = language
-			standIn := newStandIn(camera + "&subtype=" + subtype)
-			require.NotNil(t, standIn)
-			require.Len(t, standIn.frames, 4)
-			require.Equal(t, []byte{
-				h264.NALUTypeSPS, h264.NALUTypePPS, h264.NALUTypeIFrame,
-			}, h264.NALUTypes(standIn.frames[0]))
-			for _, frame := range standIn.frames[1:] {
-				require.Equal(t, []byte{h264.NALUTypePFrame}, h264.NALUTypes(frame))
+			for _, why := range []string{standInLimit, standInStopped} {
+				standIn := newStandIn(camera+"&subtype="+subtype, why)
+				require.NotNil(t, standIn)
+				require.Len(t, standIn.pictures, 3)
+				for _, frames := range standIn.pictures {
+					require.Len(t, frames, 8)
+					require.Equal(t, []byte{
+						h264.NALUTypeSPS, h264.NALUTypePPS, h264.NALUTypeIFrame,
+					}, h264.NALUTypes(frames[0]))
+					for _, frame := range frames[1:] {
+						require.Equal(t, []byte{h264.NALUTypePFrame}, h264.NALUTypes(frame))
+					}
+					sps, pps := h264.GetParameterSet(h264.AVCCToCodec(frames[0]).FmtpLine)
+					require.Equal(t, height, h264.DecodeSPS(sps).Height())
+					require.NotEmpty(t, pps)
+					seen[string(frames[0])] = true
+				}
 			}
-			sps, pps := h264.GetParameterSet(standIn.Medias[0].Codecs[0].FmtpLine)
-			require.Equal(t, height, h264.DecodeSPS(sps).Height())
-			require.NotEmpty(t, pps)
-			pictures[string(standIn.frames[0])] = true
 		}
 	}
-	require.Len(t, pictures, 4, "a picture for each language and size")
+	require.Len(t, seen, 16, "4 pictures in 2 languages and 2 sizes")
 
 	standInLanguage = "xx"
-	require.True(t, pictures[string(newStandIn(camera).frames[0])], "English")
-	require.Nil(t, newStandIn("xiaomi://1:cn@192.168.1.3?did=2&model=chuangmi.camera.v2"))
+	require.NotNil(t, newStandIn(camera, standInLimit), "in English")
+	require.Nil(t, newStandIn(camera, "no such picture"))
+	require.Nil(t, insteadOf("xiaomi://1:cn@192.168.1.3?did=2&model=chuangmi.camera.v2", standInLimit))
 	require.Nil(t, splitFrames([]byte("\x00\x00\x00\x09short")))
 }
 
 func TestStandInPlays(t *testing.T) {
-	standIn := newStandIn("xiaomi://1:cn@192.168.1.2?did=9&mac=AF&model=chuangmi.gateway.ipc011")
+	const camera = "xiaomi://1:cn@192.168.1.2?did=9&mac=AF&model=chuangmi.gateway.ipc011"
+	standIn := newStandIn(camera, standInLimit)
 
 	var mu sync.Mutex
 	got := map[string][]*core.Packet{}
@@ -295,15 +302,22 @@ func TestStandInPlays(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() { done <- standIn.Start() }()
-	time.Sleep(1300 * time.Millisecond)
+	time.Sleep(800 * time.Millisecond)
+	standIn.Say(streams.StandInStarting)
+	time.Sleep(500 * time.Millisecond)
 	require.NoError(t, standIn.Stop())
 	require.NoError(t, standIn.Stop())
 	require.Error(t, <-done)
 
 	video, audio := got[core.CodecH264], got[core.CodecPCMA]
-	require.Len(t, video, 3)
-	require.True(t, h264.IsKeyframe(video[0].Payload), "a whole picture comes first")
+	off, starting := standIn.pictures[streams.StandInOff], standIn.pictures[streams.StandInStarting]
+	require.GreaterOrEqual(t, len(video), 3)
+	require.Equal(t, off[0], video[0].Payload)
+	require.Equal(t, off[1], video[1].Payload)
 	require.InDelta(t, 45000, video[1].Timestamp-video[0].Timestamp, 9000)
+	// something new does not have to wait for its turn
+	require.Equal(t, starting[0], video[2].Payload)
+	require.InDelta(t, 72000, video[2].Timestamp-video[0].Timestamp, 9000)
 
 	require.InDelta(t, 31, len(audio), 4)
 	for i, packet := range audio {

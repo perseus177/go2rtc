@@ -7,14 +7,16 @@ import (
 	"errors"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/AlexxIT/go2rtc/internal/streams"
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/h264"
 	"github.com/pion/rtp"
 )
 
-// Pictures by language and height, see make.py for what is in them.
+// Pictures by language, subject and height, see make.py for what is in them.
 //
 //go:embed standin/*.bin
 var standInFiles embed.FS
@@ -22,6 +24,12 @@ var standInFiles embed.FS
 // standInLanguage is the one of the text in the picture. English is used when
 // there is no picture in it.
 var standInLanguage = "en"
+
+// Why the camera does not run.
+const (
+	standInLimit   = "limit"
+	standInStopped = "stopped"
+)
 
 const (
 	standInFrame = 500 * time.Millisecond // as in make.py
@@ -37,15 +45,16 @@ const (
 // formats are those of the camera, so that a player does not notice the change.
 type standIn struct {
 	core.Connection
-	key    string // of the camera, see pauseKey
-	frames [][]byte
+	key      string // of the camera, see pauseKey
+	pictures map[streams.StandInNews][][]byte
+	news     atomic.Int32
 
 	done chan struct{}
 	stop sync.Once
 }
 
 // newStandIn returns nil if there is no picture to show.
-func newStandIn(rawURL string) *standIn {
+func newStandIn(rawURL, why string) *standIn {
 	key, _, _ := pauseKey(rawURL)
 	if key == "" {
 		return nil
@@ -55,13 +64,15 @@ func newStandIn(rawURL string) *standIn {
 	if u, err := url.Parse(rawURL); err == nil && u.Query().Get("subtype") == "1" {
 		size = "720"
 	}
-	data, err := standInFiles.ReadFile("standin/" + standInLanguage + "-" + size + ".bin")
-	if err != nil {
-		data, _ = standInFiles.ReadFile("standin/en-" + size + ".bin")
+	pictures := map[streams.StandInNews][][]byte{
+		streams.StandInOff:      loadPicture(why, size),
+		streams.StandInStarting: loadPicture("starting", size),
+		streams.StandInFailed:   loadPicture("failed", size),
 	}
-	frames := splitFrames(data)
-	if len(frames) == 0 {
-		return nil
+	for _, frames := range pictures {
+		if len(frames) == 0 {
+			return nil
+		}
 	}
 
 	return &standIn{
@@ -72,7 +83,7 @@ func newStandIn(rawURL string) *standIn {
 				{
 					Kind:      core.KindVideo,
 					Direction: core.DirectionRecvonly,
-					Codecs:    []*core.Codec{h264.AVCCToCodec(frames[0])},
+					Codecs:    []*core.Codec{h264.AVCCToCodec(pictures[streams.StandInOff][0])},
 				},
 				{
 					Kind:      core.KindAudio,
@@ -81,10 +92,19 @@ func newStandIn(rawURL string) *standIn {
 				},
 			},
 		},
-		key:    key,
-		frames: frames,
-		done:   make(chan struct{}),
+		key:      key,
+		pictures: pictures,
+		done:     make(chan struct{}),
 	}
+}
+
+func loadPicture(what, size string) [][]byte {
+	name := "-" + what + "-" + size + ".bin"
+	data, err := standInFiles.ReadFile("standin/" + standInLanguage + name)
+	if err != nil {
+		data, _ = standInFiles.ReadFile("standin/en" + name)
+	}
+	return splitFrames(data)
 }
 
 // splitFrames undoes pack from make.py.
@@ -109,19 +129,28 @@ func (s *standIn) Start() error {
 	// The sound of the camera goes by the clock as well, so it goes on from there.
 	audioStart := audioClock(started)
 
-	var frame int
+	var sequence uint16
+	var frame int  // of the picture
 	var sent int64 // samples
+	var next time.Time
+	news := s.news.Load()
 	for {
-		elapsed := time.Since(started)
-
-		if due := int(elapsed / standInFrame); due >= frame {
-			// Never more than one at a time, even if this has been held up.
-			s.write(core.CodecH264, rtp.Header{
-				SequenceNumber: uint16(frame),
-				Timestamp:      core.Now90000(),
-			}, bytes.Clone(s.frames[frame%len(s.frames)]))
-			frame++
+		// Something new is shown at once, and from its keyframe on.
+		if latest := s.news.Load(); latest != news {
+			news, frame, next = latest, 0, time.Time{}
 		}
+		if now := time.Now(); !now.Before(next) {
+			frames := s.pictures[streams.StandInNews(news)]
+			s.write(core.CodecH264, rtp.Header{
+				SequenceNumber: sequence,
+				Timestamp:      core.Now90000(),
+			}, bytes.Clone(frames[frame%len(frames)]))
+			sequence++
+			frame++
+			next = now.Add(standInFrame)
+		}
+
+		elapsed := time.Since(started)
 
 		due := elapsed.Milliseconds() * audioRate / 1000
 		if due-sent > audioRate {
@@ -156,6 +185,11 @@ func (s *standIn) write(codec string, header rtp.Header, payload []byte) {
 func (s *standIn) Stop() error {
 	s.stop.Do(func() { close(s.done) })
 	return s.Connection.Stop()
+}
+
+// Say changes the picture.
+func (s *standIn) Say(news streams.StandInNews) {
+	s.news.Store(int32(news))
 }
 
 // Left makes the camera available again, see viewersLeft.

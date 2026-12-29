@@ -142,13 +142,13 @@ func TestBattery(t *testing.T) {
 	require.NoError(t, stream.AddConsumer(first))
 	require.NoError(t, streamLow.AddConsumer(second))
 	all := func(url string) bool { return url == camera || url == low }
-	stopped, kept := StopAll(all, nil)
+	stopped, kept := StopAll(all, nil, nil)
 	require.Equal(t, 2, stopped)
 	require.Zero(t, kept)
 	require.Equal(t, stateNone, prod.state)
 	require.Equal(t, stateNone, prodLow.state)
 	require.EqualValues(t, 1, first.stops.Load())
-	stopped, _ = StopAll(all, nil)
+	stopped, _ = StopAll(all, nil, nil)
 	require.Zero(t, stopped)
 
 	// a viewer that finds out later that it has ended must not hurt
@@ -171,7 +171,7 @@ func TestBattery(t *testing.T) {
 
 	// ending the browsers leaves the player alone, and the source it needs
 	isPlayer := func(cons core.Consumer) bool { return cons == core.Consumer(player) }
-	stopped, kept = StopAll(all, isPlayer)
+	stopped, kept = StopAll(all, isPlayer, nil)
 	require.Zero(t, stopped)
 	require.Equal(t, 1, kept)
 	require.EqualValues(t, 1, browser.stops.Load())
@@ -188,7 +188,7 @@ func TestBattery(t *testing.T) {
 	// without a player there is nobody to wait for
 	stream.RemoveConsumer(player)
 	require.NoError(t, stream.AddConsumer(newViewer()))
-	stopped, kept = StopAll(all, isPlayer)
+	stopped, kept = StopAll(all, isPlayer, nil)
 	require.Equal(t, 1, stopped)
 	require.Zero(t, kept)
 	require.Equal(t, stateNone, prod.state)
@@ -198,16 +198,25 @@ func TestBattery(t *testing.T) {
 type fakeStandIn struct {
 	fakeCamera
 	left []time.Duration
+	news atomic.Int32
 }
 
 func (s *fakeStandIn) Left(shown time.Duration) {
 	s.left = append(s.left, shown)
 }
 
-// After the limit the viewers get something else, without being disconnected.
+func (s *fakeStandIn) Say(news StandInNews) {
+	s.news.Store(int32(news))
+}
+
+func (s *fakeStandIn) says(news StandInNews) bool {
+	return StandInNews(s.news.Load()) == news
+}
+
+// Without the camera its viewers get something else, and are not disconnected.
 func TestBatteryStandIn(t *testing.T) {
-	source := func(codec string) fakeCamera {
-		return fakeCamera{
+	source := func(codec string) *fakeCamera {
+		return &fakeCamera{
 			Connection: core.Connection{Medias: []*core.Media{{
 				Kind: core.KindVideo, Direction: core.DirectionRecvonly,
 				Codecs: []*core.Codec{{Name: codec, ClockRate: 90000}},
@@ -223,44 +232,64 @@ func TestBatteryStandIn(t *testing.T) {
 			return false
 		}
 	}
+	soon := func(condition func() bool, what string) {
+		t.Helper()
+		require.Eventually(t, condition, 2*time.Second, 2*time.Millisecond, what)
+	}
 
-	var dials, maxed, refusals atomic.Int32
-	var standIn *fakeStandIn
-	var hold atomic.Bool
+	var dials, maxed atomic.Int32
+	var standIn *fakeStandIn // the latest
+	var refusal atomic.Pointer[fakeStandIn]
 	standInCodec := core.CodecH264
+	newStandIn := func(url string) StandIn {
+		standIn = &fakeStandIn{fakeCamera: *source(standInCodec)}
+		return standIn
+	}
+	// What opening the camera leads to. It takes until this is known.
+	outcome := make(chan string, 1)
 
 	const camera = "fakebattery:camera"
 	HandleFunc("fakebattery", func(url string) (core.Producer, error) {
-		if hold.Load() {
-			refusal := &fakeStandIn{fakeCamera: source(core.CodecH264)}
-			if refusals.Add(1) == 1 {
-				standIn = refusal
-			}
-			return refusal, nil
-		}
 		dials.Add(1)
-		conn := source(core.CodecH264)
-		return &conn, nil
+		switch <-outcome {
+		case "refuse":
+			conn := &fakeStandIn{fakeCamera: *source(core.CodecH264)}
+			refusal.Store(conn)
+			return conn, nil
+		case "fail":
+			return nil, errors.New("no video")
+		}
+		return source(core.CodecH264), nil
 	})
 	batteryOf = func(url string) Battery {
 		return Battery{Linger: 10 * time.Second, Max: 5 * time.Minute}
 	}
 	onMax = func(url string) StandIn {
 		maxed.Add(1)
-		standIn = &fakeStandIn{fakeCamera: source(standInCodec)}
-		return standIn
+		return newStandIn(url)
 	}
 	before := streams
 	streams = map[string]*Stream{}
 	defer func() { batteryOf, onMax, streams = nil, nil, before }()
 
 	all := func(url string) bool { return url == camera }
+	stop := func() int {
+		stopped, _ := StopAll(all, nil, newStandIn)
+		return stopped
+	}
 	limit := func() { sweep(time.Now().Add(301 * time.Second)) }
 
 	stream, err := New(camera, camera)
 	require.NoError(t, err)
 	prod := stream.producers[0]
+	running := func() bool {
+		prod.mu.Lock()
+		defer prod.mu.Unlock()
+		return prod.state == stateStart && prod.standIn() == nil
+	}
+
 	first, second := newViewer(), newViewer()
+	outcome <- "work"
 	require.NoError(t, stream.AddConsumer(first))
 	require.NoError(t, stream.AddConsumer(second))
 	conn := prod.conn.(*fakeCamera)
@@ -269,6 +298,7 @@ func TestBatteryStandIn(t *testing.T) {
 	limit()
 	require.True(t, ended(conn))
 	require.Same(t, standIn, prod.conn)
+	require.True(t, standIn.says(StandInOff))
 	require.Equal(t, stateStart, prod.state)
 	require.Len(t, stream.consumers, 2)
 	require.Zero(t, first.stops.Load())
@@ -291,13 +321,17 @@ func TestBatteryStandIn(t *testing.T) {
 	require.EqualValues(t, 1, dials.Load())
 	require.Len(t, standIn.Receivers, 1)
 
-	// the camera comes back to all of them
+	// there is nothing to stop, and nobody has to be disconnected for it
+	require.Zero(t, stop())
+	require.Same(t, standIn, prod.conn)
+	require.Zero(t, first.stops.Load())
+
+	// the camera comes back to all of them, and they know in the meantime
 	require.Equal(t, 1, Resume(all))
-	require.Eventually(t, func() bool {
-		prod.mu.Lock()
-		defer prod.mu.Unlock()
-		return prod.standIn() == nil
-	}, time.Second, 5*time.Millisecond)
+	soon(func() bool { return standIn.says(StandInStarting) }, "starting")
+	require.Equal(t, 1, Resume(all), "impatient")
+	outcome <- "work"
+	soon(running, "back")
 	require.EqualValues(t, 2, dials.Load())
 	require.True(t, ended(&standIn.fakeCamera))
 	require.Empty(t, standIn.left, "nobody has left")
@@ -309,6 +343,42 @@ func TestBatteryStandIn(t *testing.T) {
 	sweep(time.Now().Add(299 * time.Second))
 	require.False(t, ended(conn), "the time has started again")
 
+	// stopped by hand: the same, only sooner
+	require.Equal(t, 1, stop())
+	require.True(t, ended(conn))
+	require.Same(t, standIn, prod.conn)
+	require.Zero(t, first.stops.Load())
+
+	// on, and off again before the camera is up
+	require.Equal(t, 1, Resume(all))
+	soon(func() bool { return standIn.says(StandInStarting) }, "starting")
+	require.Zero(t, stop())
+	outcome <- "work"
+	soon(func() bool { return standIn.says(StandInOff) }, "off")
+	require.False(t, running())
+	require.Same(t, standIn, prod.conn)
+	require.Zero(t, first.stops.Load())
+
+	// on, off and on again
+	dials.Store(0)
+	require.Equal(t, 1, Resume(all))
+	soon(func() bool { return dials.Load() == 1 }, "dialling")
+	require.Zero(t, stop())
+	require.Equal(t, 1, Resume(all))
+	outcome <- "work"
+	soon(running, "back")
+	require.EqualValues(t, 1, dials.Load())
+	require.Zero(t, first.stops.Load())
+
+	// the camera does not come up
+	require.Equal(t, 1, stop())
+	require.Equal(t, 1, Resume(all))
+	outcome <- "fail"
+	soon(func() bool { return standIn.says(StandInFailed) }, "failed")
+	require.Equal(t, 1, Resume(all))
+	outcome <- "work"
+	soon(running, "second try")
+
 	// the last viewer to leave ends the stand-in, at once
 	limit()
 	require.EqualValues(t, 2, maxed.Load())
@@ -317,40 +387,56 @@ func TestBatteryStandIn(t *testing.T) {
 	require.Equal(t, stateStart, prod.state)
 	stream.RemoveConsumer(third)
 	require.Equal(t, stateNone, prod.state)
+	require.False(t, prod.standing.Load())
 	require.True(t, ended(&standIn.fakeCamera))
 	require.Len(t, standIn.left, 1)
 	require.Less(t, standIn.left[0], time.Minute)
 
 	// the source may refuse to run at all, and give a stand-in right away
-	hold.Store(true)
+	outcome <- "refuse"
 	require.NoError(t, stream.AddConsumer(first))
+	shown := refusal.Load()
+	require.Same(t, shown, prod.conn)
+	require.Equal(t, 1, Resume(all))
+	outcome <- "refuse"
+	soon(func() bool { return refusal.Load() != shown && shown.says(StandInOff) }, "it still refuses")
+	stream.RemoveConsumer(first)
+	require.Equal(t, stateNone, prod.state)
+	require.Len(t, shown.left, 1)
+
+	// stopped while it is opened for the first time
+	open := func() chan error {
+		dials.Store(0)
+		done := make(chan error, 1)
+		go func() { done <- stream.AddConsumer(newViewer()) }()
+		soon(func() bool { return dials.Load() == 1 }, "dialling")
+		return done
+	}
+	opened := open()
+	require.Equal(t, 1, stop())
+	outcome <- "work"
+	require.NoError(t, <-opened)
+	require.False(t, running())
 	require.Same(t, standIn, prod.conn)
-	require.Equal(t, 1, Resume(all))
-	require.Eventually(t, func() bool { return refusals.Load() == 2 }, time.Second, 5*time.Millisecond)
-	prod.mu.Lock()
-	require.Same(t, standIn, prod.conn, "it still refuses")
-	prod.mu.Unlock()
-	hold.Store(false)
+	require.Len(t, stream.consumers, 1)
+	stream.RemoveConsumer(stream.consumers[0])
+	require.Equal(t, stateNone, prod.state)
 
-	// the source has stopped already, so the viewers can stay where they are
-	first.stops.Store(0)
-	stopped, _ := StopAll(all, nil)
-	require.Zero(t, stopped)
-	require.Zero(t, first.stops.Load())
-	require.Equal(t, stateStart, prod.state)
+	// and allowed again before it was open
+	opened = open()
+	require.Equal(t, 1, stop())
 	require.Equal(t, 1, Resume(all))
-	require.Eventually(t, func() bool { return !prod.standsIn() }, time.Second, 5*time.Millisecond)
-	require.Zero(t, first.stops.Load())
-
-	// the source itself does stop
-	stopped, _ = StopAll(all, nil)
-	require.Equal(t, 1, stopped)
-	require.EqualValues(t, 1, first.stops.Load())
+	outcome <- "work"
+	require.NoError(t, <-opened)
+	require.True(t, running())
+	stream.RemoveConsumer(stream.consumers[0])
+	sweep(time.Now().Add(11 * time.Second))
 	require.Equal(t, stateNone, prod.state)
 
 	// a stand-in without the right format is no use to anybody
 	standInCodec = core.CodecH265
 	viewer := newViewer()
+	outcome <- "work"
 	require.NoError(t, stream.AddConsumer(viewer))
 	limit()
 	require.EqualValues(t, 1, viewer.stops.Load())
