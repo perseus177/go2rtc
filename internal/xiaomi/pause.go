@@ -27,15 +27,14 @@ const (
 // After the time limit the camera stays off until its viewers have let go. They
 // get a picture that says so (see standin.go), and one that was left open goes on
 // showing it, forever. Whoever closes it has read it, and may open the camera
-// again. A player that has lost its connection comes back as well, but at once.
+// again, at once: with a remote control that takes less than a second.
 //
 // Some player might not cope with the picture. It would ask again and again, and
 // start one round after the other. Those ask less and less often (go2rtc up to
 // every minute, Home Assistant 10 seconds later every time), so the silence that
 // counts as letting go has to be longer than the last gap.
 const (
-	limitRead   = 5 * time.Second // shorter than this, nobody has read the picture
-	limitReopen = 2 * time.Second // sooner than this, nobody has closed and opened it
+	limitRead = 3 * time.Second // shorter than this, nobody has read the picture
 
 	limitQuiet     = time.Minute     // when nobody has asked at all since the limit
 	limitQuietOpen = 2 * time.Minute // when somebody has
@@ -50,7 +49,6 @@ type pauseState struct {
 	reason   string
 
 	quiet time.Duration // set after the time limit: opens after this much silence
-	left  time.Time     // when the last viewer has closed the picture
 }
 
 // limitError is why a camera is left alone after the time limit.
@@ -97,12 +95,10 @@ func checkPause(rawURL string, now time.Time) error {
 
 	if state.quiet > 0 {
 		gap := now.Sub(state.last)
-		reopened := !state.left.IsZero() && now.Sub(state.left) >= limitReopen
-		if reopened || gap >= state.quiet {
+		if gap >= state.quiet {
 			delete(pauses, key)
 			return nil
 		}
-		state.left = time.Time{}
 		if state.quiet == limitQuiet {
 			// The format is read by the Home Assistant integration.
 			log.Info().Msgf("xiaomi: hold did=%s mac=%s quiet=%.0fs", did, mac, limitQuietOpen.Seconds())
@@ -129,7 +125,7 @@ func holdCamera(key string, now time.Time) {
 }
 
 // viewersLeft notes that nobody looks at the picture any more that has been shown
-// instead of the camera.
+// instead of the camera. If it was closed by a person, that ends the pause.
 func viewersLeft(key string, shown time.Duration, now time.Time) {
 	pausesMu.Lock()
 	defer pausesMu.Unlock()
@@ -138,10 +134,11 @@ func viewersLeft(key string, shown time.Duration, now time.Time) {
 	if state == nil || state.quiet == 0 {
 		return
 	}
-	state.last = now
 	if shown >= limitRead {
-		state.left = now
+		delete(pauses, key)
+		return
 	}
+	state.last = now
 }
 
 // allowCamera ends every pause of the camera, whatever the reason. Only a person

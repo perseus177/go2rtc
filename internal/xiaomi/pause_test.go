@@ -223,27 +223,23 @@ func TestLimitViewerLeftOpen(t *testing.T) {
 }
 
 // Whoever has read that the time is up, and closes the picture, can open the
-// camera again. A player that has only lost its connection can't.
+// camera again. A player that can't show the picture can't.
 func TestLimitPictureClosed(t *testing.T) {
 	const camera = "xiaomi://1:cn@192.168.1.2?did=9&mac=AF&model=chuangmi.gateway.ipc011"
 	key, _, _ := pauseKey(camera)
 	now := time.Now()
-	refused := func(after time.Duration, why string) {
-		now = now.Add(after)
-		var limit *limitError
-		require.ErrorAs(t, checkPause(camera, now), &limit, why)
-	}
 
 	holdCamera(key, now)
-	viewersLeft(key, time.Second, now)
-	refused(10*time.Second, "nobody can have read it")
-
-	viewersLeft(key, time.Hour, now)
-	refused(time.Second, "too quick for a person")
-	refused(10*time.Second, "the same player again")
+	for i := 0; i < 10; i++ {
+		// Kodi opens a stream twice, and closes the first one at once
+		viewersLeft(key, 90*time.Millisecond, now)
+		now = now.Add(30 * time.Second)
+		var limit *limitError
+		require.ErrorAs(t, checkPause(camera, now), &limit, "nobody can have read it")
+	}
 
 	viewersLeft(key, limitRead, now)
-	require.NoError(t, checkPause(camera, now.Add(limitReopen)))
+	require.NoError(t, checkPause(camera, now), "a person, with a quick finger")
 	require.NoError(t, checkPause(camera, now), "over for good")
 
 	// without a limit there is nothing to end
