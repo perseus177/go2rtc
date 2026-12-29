@@ -6,10 +6,12 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
+	"github.com/AlexxIT/go2rtc/pkg/h264"
 	"github.com/AlexxIT/go2rtc/pkg/rtsp"
 	"github.com/AlexxIT/go2rtc/pkg/webrtc"
 	"github.com/AlexxIT/go2rtc/pkg/xiaomi/legacy"
@@ -218,6 +220,100 @@ func TestLimitViewerLeftOpen(t *testing.T) {
 	}
 	require.Equal(t, limitQuietMax, wait)
 	require.Greater(t, now.Sub(started), time.Hour)
+}
+
+// Whoever has read that the time is up, and closes the picture, can open the
+// camera again. A player that has only lost its connection can't.
+func TestLimitPictureClosed(t *testing.T) {
+	const camera = "xiaomi://1:cn@192.168.1.2?did=9&mac=AF&model=chuangmi.gateway.ipc011"
+	key, _, _ := pauseKey(camera)
+	now := time.Now()
+	refused := func(after time.Duration, why string) {
+		now = now.Add(after)
+		var limit *limitError
+		require.ErrorAs(t, checkPause(camera, now), &limit, why)
+	}
+
+	holdCamera(key, now)
+	viewersLeft(key, time.Second, now)
+	refused(10*time.Second, "nobody can have read it")
+
+	viewersLeft(key, time.Hour, now)
+	refused(time.Second, "too quick for a person")
+	refused(10*time.Second, "the same player again")
+
+	viewersLeft(key, limitRead, now)
+	require.NoError(t, checkPause(camera, now.Add(limitReopen)))
+	require.NoError(t, checkPause(camera, now), "over for good")
+
+	// without a limit there is nothing to end
+	viewersLeft(key, time.Hour, now)
+	require.NoError(t, checkPause(camera, now))
+}
+
+func TestStandIn(t *testing.T) {
+	const camera = "xiaomi://1:cn@192.168.1.2?did=9&mac=AF&model=chuangmi.gateway.ipc011"
+	defer func() { standInLanguage = "en" }()
+
+	pictures := map[string]bool{}
+	for _, language := range []string{"en", "sk"} {
+		for subtype, height := range map[string]uint16{"0": 1080, "1": 720, "2": 1080} {
+			standInLanguage = language
+			standIn := newStandIn(camera + "&subtype=" + subtype)
+			require.NotNil(t, standIn)
+			require.Len(t, standIn.frames, 4)
+			require.Equal(t, []byte{
+				h264.NALUTypeSPS, h264.NALUTypePPS, h264.NALUTypeIFrame,
+			}, h264.NALUTypes(standIn.frames[0]))
+			for _, frame := range standIn.frames[1:] {
+				require.Equal(t, []byte{h264.NALUTypePFrame}, h264.NALUTypes(frame))
+			}
+			sps, pps := h264.GetParameterSet(standIn.Medias[0].Codecs[0].FmtpLine)
+			require.Equal(t, height, h264.DecodeSPS(sps).Height())
+			require.NotEmpty(t, pps)
+			pictures[string(standIn.frames[0])] = true
+		}
+	}
+	require.Len(t, pictures, 4, "a picture for each language and size")
+
+	standInLanguage = "xx"
+	require.True(t, pictures[string(newStandIn(camera).frames[0])], "English")
+	require.Nil(t, newStandIn("xiaomi://1:cn@192.168.1.3?did=2&model=chuangmi.camera.v2"))
+	require.Nil(t, splitFrames([]byte("\x00\x00\x00\x09short")))
+}
+
+func TestStandInPlays(t *testing.T) {
+	standIn := newStandIn("xiaomi://1:cn@192.168.1.2?did=9&mac=AF&model=chuangmi.gateway.ipc011")
+
+	var mu sync.Mutex
+	got := map[string][]*core.Packet{}
+	for _, media := range standIn.Medias {
+		track, err := standIn.GetTrack(media, media.Codecs[0])
+		require.NoError(t, err)
+		track.Input = func(packet *core.Packet) {
+			mu.Lock()
+			got[track.Codec.Name] = append(got[track.Codec.Name], packet)
+			mu.Unlock()
+		}
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- standIn.Start() }()
+	time.Sleep(1300 * time.Millisecond)
+	require.NoError(t, standIn.Stop())
+	require.NoError(t, standIn.Stop())
+	require.Error(t, <-done)
+
+	video, audio := got[core.CodecH264], got[core.CodecPCMA]
+	require.Len(t, video, 3)
+	require.True(t, h264.IsKeyframe(video[0].Payload), "a whole picture comes first")
+	require.InDelta(t, 45000, video[1].Timestamp-video[0].Timestamp, 9000)
+
+	require.InDelta(t, 31, len(audio), 4)
+	for i, packet := range audio {
+		require.Len(t, packet.Payload, audioPacket)
+		require.EqualValues(t, audioPacket*i, packet.Timestamp-audio[0].Timestamp)
+	}
 }
 
 func TestGatewayBusy(t *testing.T) {

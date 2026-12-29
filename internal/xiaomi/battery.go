@@ -29,12 +29,17 @@ func initBattery(linger, max int) {
 			}
 			return streams.Battery{}
 		},
-		func(rawURL string) {
+		func(rawURL string) streams.StandIn {
 			key, did, mac := pauseKey(rawURL)
 			holdCamera(key, time.Now())
 
 			// The format is read by the Home Assistant integration.
 			log.Info().Msgf("xiaomi: limit did=%s mac=%s after=%.0fs", did, mac, battery.Max.Seconds())
+
+			if standIn := newStandIn(rawURL); standIn != nil {
+				return standIn
+			}
+			return nil
 		},
 	)
 
@@ -80,8 +85,9 @@ func postedMac(w http.ResponseWriter, r *http.Request) string {
 	return mac
 }
 
-// apiAllow lets one camera be opened again at once. If it is running already, its
-// time starts again: whoever asks now gets as much of it as the first viewer.
+// apiAllow lets one camera be opened again at once, and does so for viewers who
+// have been told that the time is up. If the camera is running already, its time
+// starts again: whoever asks now gets as much of it as the first viewer.
 func apiAllow(w http.ResponseWriter, r *http.Request) {
 	mac := postedMac(w, r)
 	if mac == "" {
@@ -89,9 +95,10 @@ func apiAllow(w http.ResponseWriter, r *http.Request) {
 	}
 	allowed := allowCamera(mac)
 	renewed := streams.Renew(sameCamera(mac))
+	resumed := streams.Resume(sameCamera(mac))
 	log.Debug().Msgf(
-		"xiaomi: viewing allowed for mac=%s, %d pause(s) ended, %d stream(s) renewed",
-		url.QueryEscape(mac), allowed, renewed,
+		"xiaomi: viewing allowed for mac=%s, %d pause(s) ended, %d stream(s) renewed, %d resumed",
+		url.QueryEscape(mac), allowed, renewed, resumed,
 	)
 	api.ResponseJSON(w, map[string]int{"allowed": allowed, "renewed": renewed})
 }

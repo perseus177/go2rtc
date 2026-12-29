@@ -1,6 +1,7 @@
 package legacy
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/url"
@@ -201,8 +202,11 @@ func (c *Producer) Protocol() string {
 }
 
 func (c *Producer) Start() error {
-	var audioTS uint32
+	// The time of the video goes by the clock. With the sound doing the same, both
+	// go on where they were when the camera is opened again for the same viewers.
+	audioTS := uint32(time.Now().UnixMilli() * 8) // for 8 kHz
 	var videoSeq, audioSeq uint16
+	var started bool
 
 	for {
 		_ = c.client.SetDeadline(time.Now().Add(5 * time.Second))
@@ -223,6 +227,11 @@ func (c *Producer) Start() error {
 			avcc := annexb.EncodeToAVCC(payload)
 			if len(avcc) < 5 {
 				continue // no picture inside, and nobody down the line expects that
+			}
+			// Until the first whole picture there is nothing to see. For viewers who
+			// have been looking at something else it would be garbage.
+			if started = started || hasKeyframe(codec, avcc); !started {
+				continue
 			}
 			pkt = &core.Packet{
 				Header: rtp.Header{
@@ -281,6 +290,29 @@ func (c *Producer) Start() error {
 			}
 		}
 	}
+}
+
+// hasKeyframe looks for a whole picture. The data can be damaged.
+func hasKeyframe(codec byte, avcc []byte) bool {
+	for len(avcc) > 4 {
+		if codec == tutk.CodecH264 {
+			if h264.NALUType(avcc) == h264.NALUTypeIFrame {
+				return true
+			}
+		} else {
+			switch h265.NALUType(avcc) {
+			case h265.NALUTypeIFrame, h265.NALUTypeIFrame2, h265.NALUTypeIFrame3:
+				return true
+			}
+		}
+
+		size := int64(binary.BigEndian.Uint32(avcc)) + 4
+		if size == 4 || size > int64(len(avcc)) {
+			break
+		}
+		avcc = avcc[size:]
+	}
+	return false
 }
 
 func (c *Producer) Stop() error {

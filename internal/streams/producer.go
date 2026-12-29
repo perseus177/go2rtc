@@ -155,7 +155,11 @@ func (p *Producer) start() {
 	}
 	p.startedAt = time.Now()
 
-	log.Debug().Msgf("[streams] start producer url=%s", p.url)
+	if p.standIn() == nil {
+		log.Debug().Msgf("[streams] start producer url=%s", p.url)
+	} else {
+		log.Debug().Msgf("[streams] start stand-in url=%s", p.url)
+	}
 
 	p.state = stateStart
 	p.workerID++
@@ -209,6 +213,15 @@ func (p *Producer) reconnect(workerID, retry int) {
 		return
 	}
 
+	// the previous connection has failed already, there is nothing to learn from its end
+	_ = p.replace(conn)
+
+	go p.worker(conn, workerID)
+}
+
+// replace moves everybody over to another connection, and ends the previous one.
+// The lock must be held.
+func (p *Producer) replace(conn core.Producer) error {
 	for _, media := range conn.GetMedias() {
 		switch media.Direction {
 		case core.DirectionRecvonly:
@@ -240,12 +253,11 @@ func (p *Producer) reconnect(workerID, retry int) {
 		}
 	}
 
-	// stop previous connection after moving tracks (fix ghost exec/ffmpeg)
-	_ = p.conn.Stop()
 	// swap connections
+	previous := p.conn
 	p.conn = conn
-
-	go p.worker(conn, workerID)
+	// stop previous connection after moving tracks (fix ghost exec/ffmpeg)
+	return previous.Stop()
 }
 
 // watched is true while somebody takes or sends media.
@@ -279,7 +291,15 @@ func (p *Producer) stop() (running bool) {
 		running = true
 	}
 
-	log.Debug().Msgf("[streams] stop producer url=%s", p.url)
+	if standIn := p.standIn(); standIn == nil {
+		log.Debug().Msgf("[streams] stop producer url=%s", p.url)
+	} else {
+		log.Debug().Msgf("[streams] stop stand-in url=%s", p.url)
+		if running {
+			standIn.Left(time.Since(p.startedAt))
+			running = false // the source itself was not
+		}
+	}
 
 	if p.conn != nil {
 		if err := p.conn.Stop(); err != nil {

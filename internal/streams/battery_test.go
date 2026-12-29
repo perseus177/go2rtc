@@ -73,7 +73,7 @@ func TestBattery(t *testing.T) {
 		}
 		return Battery{Linger: 10 * time.Second, Max: 5 * time.Minute}
 	}
-	onMax = func(url string) { maxed.Add(1) }
+	onMax = func(url string) StandIn { maxed.Add(1); return nil }
 	before := streams
 	streams = map[string]*Stream{}
 	defer func() { batteryOf, onMax, streams = nil, nil, before }()
@@ -193,4 +193,155 @@ func TestBattery(t *testing.T) {
 	require.Zero(t, kept)
 	require.Equal(t, stateNone, prod.state)
 	require.Zero(t, Renew(all))
+}
+
+type fakeStandIn struct {
+	fakeCamera
+	left []time.Duration
+}
+
+func (s *fakeStandIn) Left(shown time.Duration) {
+	s.left = append(s.left, shown)
+}
+
+// After the limit the viewers get something else, without being disconnected.
+func TestBatteryStandIn(t *testing.T) {
+	source := func(codec string) fakeCamera {
+		return fakeCamera{
+			Connection: core.Connection{Medias: []*core.Media{{
+				Kind: core.KindVideo, Direction: core.DirectionRecvonly,
+				Codecs: []*core.Codec{{Name: codec, ClockRate: 90000}},
+			}}},
+			stopped: make(chan struct{}),
+		}
+	}
+	ended := func(camera *fakeCamera) bool {
+		select {
+		case <-camera.stopped:
+			return true
+		default:
+			return false
+		}
+	}
+
+	var dials, maxed, refusals atomic.Int32
+	var standIn *fakeStandIn
+	var hold atomic.Bool
+	standInCodec := core.CodecH264
+
+	const camera = "fakebattery:camera"
+	HandleFunc("fakebattery", func(url string) (core.Producer, error) {
+		if hold.Load() {
+			refusal := &fakeStandIn{fakeCamera: source(core.CodecH264)}
+			if refusals.Add(1) == 1 {
+				standIn = refusal
+			}
+			return refusal, nil
+		}
+		dials.Add(1)
+		conn := source(core.CodecH264)
+		return &conn, nil
+	})
+	batteryOf = func(url string) Battery {
+		return Battery{Linger: 10 * time.Second, Max: 5 * time.Minute}
+	}
+	onMax = func(url string) StandIn {
+		maxed.Add(1)
+		standIn = &fakeStandIn{fakeCamera: source(standInCodec)}
+		return standIn
+	}
+	before := streams
+	streams = map[string]*Stream{}
+	defer func() { batteryOf, onMax, streams = nil, nil, before }()
+
+	all := func(url string) bool { return url == camera }
+	limit := func() { sweep(time.Now().Add(301 * time.Second)) }
+
+	stream, err := New(camera, camera)
+	require.NoError(t, err)
+	prod := stream.producers[0]
+	first, second := newViewer(), newViewer()
+	require.NoError(t, stream.AddConsumer(first))
+	require.NoError(t, stream.AddConsumer(second))
+	conn := prod.conn.(*fakeCamera)
+
+	// the camera stops, the viewers stay
+	limit()
+	require.True(t, ended(conn))
+	require.Same(t, standIn, prod.conn)
+	require.Equal(t, stateStart, prod.state)
+	require.Len(t, stream.consumers, 2)
+	require.Zero(t, first.stops.Load())
+
+	// and get what the stand-in sends
+	require.Len(t, standIn.Receivers, 1)
+	standIn.Receivers[0].WriteRTP(&core.Packet{Payload: []byte{1}})
+	require.Equal(t, 1, first.Senders[0].Packets)
+	require.Equal(t, 1, second.Senders[0].Packets)
+
+	// that costs no battery, so it may go on; there is no time to start again
+	sweep(time.Now().Add(24 * time.Hour))
+	require.EqualValues(t, 1, maxed.Load())
+	require.Same(t, standIn, prod.conn)
+	require.Zero(t, Renew(all))
+
+	// whoever comes now sees the same
+	third := newViewer()
+	require.NoError(t, stream.AddConsumer(third))
+	require.EqualValues(t, 1, dials.Load())
+	require.Len(t, standIn.Receivers, 1)
+
+	// the camera comes back to all of them
+	require.Equal(t, 1, Resume(all))
+	require.Eventually(t, func() bool {
+		prod.mu.Lock()
+		defer prod.mu.Unlock()
+		return prod.standIn() == nil
+	}, time.Second, 5*time.Millisecond)
+	require.EqualValues(t, 2, dials.Load())
+	require.True(t, ended(&standIn.fakeCamera))
+	require.Empty(t, standIn.left, "nobody has left")
+	conn = prod.conn.(*fakeCamera)
+	conn.Receivers[0].WriteRTP(&core.Packet{Payload: []byte{1}})
+	require.Equal(t, 2, first.Senders[0].Packets)
+	require.Zero(t, first.stops.Load())
+	require.Zero(t, Resume(all), "it is running")
+	sweep(time.Now().Add(299 * time.Second))
+	require.False(t, ended(conn), "the time has started again")
+
+	// the last viewer to leave ends the stand-in, at once
+	limit()
+	require.EqualValues(t, 2, maxed.Load())
+	stream.RemoveConsumer(first)
+	stream.RemoveConsumer(second)
+	require.Equal(t, stateStart, prod.state)
+	stream.RemoveConsumer(third)
+	require.Equal(t, stateNone, prod.state)
+	require.True(t, ended(&standIn.fakeCamera))
+	require.Len(t, standIn.left, 1)
+	require.Less(t, standIn.left[0], time.Minute)
+
+	// the source may refuse to run at all, and give a stand-in right away
+	hold.Store(true)
+	require.NoError(t, stream.AddConsumer(first))
+	require.Same(t, standIn, prod.conn)
+	require.Equal(t, 1, Resume(all))
+	require.Eventually(t, func() bool { return refusals.Load() == 2 }, time.Second, 5*time.Millisecond)
+	prod.mu.Lock()
+	require.Same(t, standIn, prod.conn, "it still refuses")
+	prod.mu.Unlock()
+	hold.Store(false)
+	stopped, _ := StopAll(all, nil)
+	require.Zero(t, stopped, "the camera was not running")
+	require.Equal(t, stateNone, prod.state)
+	require.Len(t, standIn.left, 1)
+
+	// a stand-in without the right format is no use to anybody
+	standInCodec = core.CodecH265
+	viewer := newViewer()
+	require.NoError(t, stream.AddConsumer(viewer))
+	limit()
+	require.EqualValues(t, 1, viewer.stops.Load())
+	require.Equal(t, stateNone, prod.state)
+	require.Empty(t, stream.consumers)
 }

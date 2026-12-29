@@ -14,21 +14,31 @@ type Battery struct {
 	// Some players open a stream twice, first to look at it and then to play it;
 	// without this the camera would be stopped and started again in between.
 	Linger time.Duration
-	// Max ends the stream for everybody after this long. A viewer can't be
+	// Max ends the source for everybody after this long. A viewer can't be
 	// trusted to leave: one was seen to go on receiving for more than an hour
 	// after its page had hidden the picture.
 	Max time.Duration
 }
 
+// StandIn is a source that viewers get instead of the one they asked for, while
+// that one is not to run. Without it their player would go on showing the last
+// picture, as if nothing had happened.
+type StandIn interface {
+	core.Producer
+	// Left is called when the last viewer has gone, with how long it was shown.
+	Left(shown time.Duration)
+}
+
 var (
 	batteryOf func(url string) Battery
-	onMax     func(url string)
+	onMax     func(url string) StandIn
 	sweepOnce sync.Once
 )
 
 // HandleBattery sets how to tell battery sources, and what to do when one of
-// them has reached its Max.
-func HandleBattery(of func(url string) Battery, max func(url string)) {
+// them has reached its Max. The viewers get what max returns; with nil, they are
+// disconnected.
+func HandleBattery(of func(url string) Battery, max func(url string) StandIn) {
 	batteryOf, onMax = of, max
 	sweepOnce.Do(func() {
 		go func() {
@@ -48,7 +58,7 @@ func (p *Producer) linger() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.state != stateStart {
+	if p.state != stateStart || p.standIn() != nil {
 		return false
 	}
 	if p.idleAt.IsZero() {
@@ -80,14 +90,15 @@ func sweep(now time.Time) {
 			if battery == (Battery{}) || !prod.mu.TryLock() {
 				continue // the lock is held while dialling, nothing to do then
 			}
-			running := prod.state == stateStart
+			running := prod.state == stateStart && prod.standIn() == nil
 			tooLong := running && battery.Max > 0 && now.Sub(prod.startedAt) >= battery.Max
 			idle := running && !prod.idleAt.IsZero() && now.Sub(prod.idleAt) >= battery.Linger
 			prod.mu.Unlock()
 
 			if tooLong {
-				onMax(prod.url)
-				stream.Stop(nil)
+				if standIn := onMax(prod.url); standIn == nil || !prod.standBy(standIn) {
+					stream.Stop(nil)
+				}
 			} else if idle {
 				stream.stopIdle(prod)
 			}
@@ -136,21 +147,122 @@ func Renew(match func(url string) bool) (n int) {
 }
 
 func (p *Producer) renew() bool {
-	// The lock is held for longer only while dialling, and the time of a source
-	// that is being opened has not started yet.
+	// The time of a source that is being opened has not started yet.
+	if !p.lockUnlessDialling() {
+		return false
+	}
+	defer p.mu.Unlock()
+
+	if p.state != stateStart || p.standIn() != nil {
+		return false
+	}
+	p.startedAt = time.Now()
+	return true
+}
+
+// lockUnlessDialling gives up on a source that is being opened, because that can
+// take half a minute. In all other cases the lock is held for a moment only.
+func (p *Producer) lockUnlessDialling() bool {
 	for try := 0; !p.mu.TryLock(); try++ {
 		if try == 20 {
 			return false
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+	return true
+}
+
+// standIn is what the viewers get at the moment instead of the source, or nil.
+// The lock must be held.
+func (p *Producer) standIn() StandIn {
+	standIn, _ := p.conn.(StandIn)
+	return standIn
+}
+
+// standBy ends the source, but not its viewers: they get the stand-in. It returns
+// false when that would leave one of them without a picture or sound.
+func (p *Producer) standBy(standIn StandIn) bool {
+	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.state != stateStart {
+	if p.state != stateStart || !p.watched() || len(p.senders) > 0 {
 		return false
 	}
-	p.startedAt = time.Now()
+	for _, receiver := range p.receivers {
+		if !provides(standIn, receiver.Codec) {
+			return false
+		}
+	}
+
+	log.Debug().Msgf("[streams] stop producer url=%s", p.url)
+	p.swap(standIn)
 	return true
+}
+
+func provides(prod core.Producer, codec *core.Codec) bool {
+	for _, media := range prod.GetMedias() {
+		if media.Direction == core.DirectionRecvonly && media.MatchCodec(codec) != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// swap goes on with another connection, as if the source had just started. The
+// lock must be held.
+func (p *Producer) swap(conn core.Producer) {
+	p.workerID++ // the previous connection ends on purpose
+	if err := p.replace(conn); err != nil {
+		log.Warn().Err(err).Msg("[streams] stop producer failed")
+	}
+	p.startedAt = time.Now()
+	p.idleAt = time.Time{}
+
+	go p.worker(conn, p.workerID)
+}
+
+// Resume opens matching sources again whose viewers have been given a stand-in,
+// and returns how many there are. The viewers keep the stand-in until then.
+func Resume(match func(url string) bool) (n int) {
+	for _, stream := range allStreams() {
+		for _, prod := range stream.producers {
+			if !match(prod.url) || !prod.lockUnlessDialling() {
+				continue
+			}
+			waiting := prod.state == stateStart && prod.standIn() != nil
+			prod.mu.Unlock()
+
+			if waiting {
+				n++
+				go prod.resume()
+			}
+		}
+	}
+	return
+}
+
+func (p *Producer) resume() {
+	// Held while dialling, like everywhere else: whoever comes in the meantime
+	// has to wait for this connection, and must not open a second one.
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.state != stateStart || p.standIn() == nil {
+		return
+	}
+
+	conn, err := GetProducer(p.url)
+	if err != nil {
+		log.Debug().Msgf("[streams] resume: %s", err)
+		return
+	}
+	if _, ok := conn.(StandIn); ok {
+		_ = conn.Stop()
+		return
+	}
+
+	log.Debug().Msgf("[streams] start producer url=%s", p.url)
+	p.swap(conn)
 }
 
 // StopAll ends all streams with a matching source, and returns how many of them

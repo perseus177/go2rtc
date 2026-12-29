@@ -26,8 +26,9 @@ func Init() {
 		Cfg       map[string]string `yaml:"xiaomi"`
 		Passcodes map[string]string `yaml:"xiaomi_passcode"`
 		Battery   struct {
-			Linger int `yaml:"linger"`
-			Max    int `yaml:"max"`
+			Linger   int    `yaml:"linger"`
+			Max      int    `yaml:"max"`
+			Language string `yaml:"language"`
 		} `yaml:"xiaomi_battery"`
 	}
 	app.LoadConfig(&v)
@@ -39,11 +40,20 @@ func Init() {
 
 	loadP2PCache()
 
+	if v.Battery.Language != "" {
+		standInLanguage = v.Battery.Language
+	}
 	initBattery(v.Battery.Linger, v.Battery.Max)
 
 	streams.HandleFunc("xiaomi", func(rawURL string) (core.Producer, error) {
 		started := time.Now()
 		if err := checkPause(rawURL, started); err != nil {
+			var limit *limitError
+			if errors.As(err, &limit) {
+				if standIn := newStandIn(rawURL); standIn != nil {
+					return standIn, nil
+				}
+			}
 			return nil, err
 		}
 		stopOtherQualities(rawURL)

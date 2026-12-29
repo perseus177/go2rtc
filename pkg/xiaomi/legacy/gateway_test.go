@@ -207,6 +207,8 @@ func TestDialVideo(t *testing.T) {
 		[]byte("\x00\x00\x00\x01\x67\x42\xc0\x1f\x95\xa0\x14\x01\x6e\x40" +
 			"\x00\x00\x00\x01\x68\xce\x3c\x80" +
 			"\x00\x00\x00\x01\x65\x88\x84\x00\x10\x00\x00\x00"),
+		// The rest of a picture that nobody has got.
+		[]byte("\x00\x00\x00\x01\x41\x9a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"),
 		// None of these may stop the stream, let alone the process.
 		{},
 		[]byte("\x00\x00\x00\x01\x09\x10"),
@@ -224,7 +226,13 @@ func TestDialVideo(t *testing.T) {
 	track, err := prod.GetTrack(media, media.Codecs[0])
 	require.NoError(t, err)
 	// What the RTSP and WebRTC outputs do first; it used to panic here.
-	track.Input = h264.RepairAVCC(track.Codec, func(packet *core.Packet) {})
+	first := make(chan bool, 1)
+	track.Input = h264.RepairAVCC(track.Codec, func(packet *core.Packet) {
+		select {
+		case first <- hasKeyframe(tutk.CodecH264, packet.Payload):
+		default:
+		}
+	})
 
 	done := make(chan error, 1)
 	go func() { done <- prod.Start() }()
@@ -234,7 +242,23 @@ func TestDialVideo(t *testing.T) {
 	case <-time.After(2 * time.Second):
 	}
 
+	require.True(t, <-first, "nothing before the first whole picture")
+
 	stops := g.count(cmdVideoStop)
 	require.NoError(t, prod.Stop())
 	require.Greater(t, g.count(cmdVideoStop), stops)
+}
+
+func TestHasKeyframe(t *testing.T) {
+	key := []byte("\x00\x00\x00\x02\x67\x42\x00\x00\x00\x02\x65\x88")
+	require.True(t, hasKeyframe(tutk.CodecH264, key))
+	require.False(t, hasKeyframe(tutk.CodecH264, key[:6]))
+	require.True(t, hasKeyframe(tutk.CodecH265, []byte("\x00\x00\x00\x02\x26\x01")))
+
+	// damaged
+	for _, data := range []string{
+		"", "\x00", "\x00\x00\x00\x00\x01", "\xff\xff\xff\xff\x01", "\x00\x00\x00\x02\x67\x42\x00\x00\x00",
+	} {
+		require.False(t, hasKeyframe(tutk.CodecH264, []byte(data)), "%x", data)
+	}
 }
