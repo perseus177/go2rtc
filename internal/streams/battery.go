@@ -179,6 +179,16 @@ func (p *Producer) standIn() StandIn {
 	return standIn
 }
 
+// standsIn is true while the viewers get a stand-in.
+func (p *Producer) standsIn() bool {
+	if !p.lockUnlessDialling() {
+		return false
+	}
+	defer p.mu.Unlock()
+
+	return p.state == stateStart && p.standIn() != nil
+}
+
 // standBy ends the source, but not its viewers: they get the stand-in. It returns
 // false when that would leave one of them without a picture or sound.
 func (p *Producer) standBy(standIn StandIn) bool {
@@ -226,13 +236,7 @@ func (p *Producer) swap(conn core.Producer) {
 func Resume(match func(url string) bool) (n int) {
 	for _, stream := range allStreams() {
 		for _, prod := range stream.producers {
-			if !match(prod.url) || !prod.lockUnlessDialling() {
-				continue
-			}
-			waiting := prod.state == stateStart && prod.standIn() != nil
-			prod.mu.Unlock()
-
-			if waiting {
+			if match(prod.url) && prod.standsIn() {
 				n++
 				go prod.resume()
 			}
@@ -268,10 +272,14 @@ func (p *Producer) resume() {
 // StopAll ends all streams with a matching source, and returns how many of them
 // were running. Viewers for whom keep is true may go on, and their source with
 // them; kept is how many there were. A nil keep spares nobody.
+//
+// Viewers of a stand-in are left alone: the source has stopped already. A browser
+// takes several seconds to find out that it has been disconnected, and somebody
+// who opens the source again meanwhile would have to wait for that.
 func StopAll(match func(url string) bool, keep func(cons core.Consumer) bool) (stopped, kept int) {
 	for _, stream := range allStreams() {
 		for _, prod := range stream.producers {
-			if !match(prod.url) {
+			if !match(prod.url) || prod.standsIn() {
 				continue
 			}
 			running, staying := stream.Stop(keep)

@@ -331,10 +331,22 @@ func TestBatteryStandIn(t *testing.T) {
 	require.Same(t, standIn, prod.conn, "it still refuses")
 	prod.mu.Unlock()
 	hold.Store(false)
+
+	// the source has stopped already, so the viewers can stay where they are
+	first.stops.Store(0)
 	stopped, _ := StopAll(all, nil)
-	require.Zero(t, stopped, "the camera was not running")
+	require.Zero(t, stopped)
+	require.Zero(t, first.stops.Load())
+	require.Equal(t, stateStart, prod.state)
+	require.Equal(t, 1, Resume(all))
+	require.Eventually(t, func() bool { return !prod.standsIn() }, time.Second, 5*time.Millisecond)
+	require.Zero(t, first.stops.Load())
+
+	// the source itself does stop
+	stopped, _ = StopAll(all, nil)
+	require.Equal(t, 1, stopped)
+	require.EqualValues(t, 1, first.stops.Load())
 	require.Equal(t, stateNone, prod.state)
-	require.Len(t, standIn.left, 1)
 
 	// a stand-in without the right format is no use to anybody
 	standInCodec = core.CodecH265
