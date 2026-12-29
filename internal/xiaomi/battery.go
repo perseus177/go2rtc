@@ -1,13 +1,17 @@
 package xiaomi
 
 import (
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/internal/api"
 	"github.com/AlexxIT/go2rtc/internal/streams"
+	"github.com/AlexxIT/go2rtc/pkg/core"
+	"github.com/AlexxIT/go2rtc/pkg/rtsp"
 )
 
 // initBattery applies the limits from the config (seconds, 0 is off) to the
@@ -76,26 +80,67 @@ func postedMac(w http.ResponseWriter, r *http.Request) string {
 	return mac
 }
 
-// apiAllow lets one camera be opened again at once.
+// apiAllow lets one camera be opened again at once. If it is running already, its
+// time starts again: whoever asks now gets as much of it as the first viewer.
 func apiAllow(w http.ResponseWriter, r *http.Request) {
 	mac := postedMac(w, r)
 	if mac == "" {
 		return
 	}
-	n := allowCamera(mac)
-	log.Debug().Msgf("xiaomi: viewing allowed for mac=%s, %d pause(s) ended", url.QueryEscape(mac), n)
-	api.ResponseJSON(w, map[string]int{"allowed": n})
+	allowed := allowCamera(mac)
+	renewed := streams.Renew(sameCamera(mac))
+	log.Debug().Msgf(
+		"xiaomi: viewing allowed for mac=%s, %d pause(s) ended, %d stream(s) renewed",
+		url.QueryEscape(mac), allowed, renewed,
+	)
+	api.ResponseJSON(w, map[string]int{"allowed": allowed, "renewed": renewed})
 }
 
-// apiStop ends all streams of one camera, whoever watches them.
+// apiStop ends all streams of one camera, whoever watches them. With
+// keep=players it leaves external players alone.
 func apiStop(w http.ResponseWriter, r *http.Request) {
 	mac := postedMac(w, r)
 	if mac == "" {
 		return
 	}
-	n := streams.StopAll(sameCamera(mac))
-	log.Debug().Msgf("xiaomi: stop requested for mac=%s, %d stream(s) running", url.QueryEscape(mac), n)
-	api.ResponseJSON(w, map[string]int{"stopped": n})
+	var keep func(cons core.Consumer) bool
+	if r.URL.Query().Get("keep") == "players" {
+		keep = externalPlayer
+	}
+	stopped, kept := streams.StopAll(sameCamera(mac), keep)
+	log.Debug().Msgf(
+		"xiaomi: stop requested for mac=%s, %d stream(s) ended, %d player(s) kept",
+		url.QueryEscape(mac), stopped, kept,
+	)
+	api.ResponseJSON(w, map[string]int{"stopped": stopped, "kept": kept})
+}
+
+// externalPlayer is a viewer that takes the stream over RTSP from another
+// machine, for example Kodi on a TV. Those of Home Assistant come over WebRTC, or
+// over RTSP from this machine.
+func externalPlayer(cons core.Consumer) bool {
+	conn, ok := cons.(*rtsp.Conn)
+	if !ok {
+		return false
+	}
+	remote, err := netip.ParseAddrPort(conn.Connection.RemoteAddr)
+	if err != nil {
+		return false
+	}
+	ip := remote.Addr().Unmap().WithZone("")
+	if ip.IsLoopback() {
+		return false
+	}
+	own, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, addr := range own {
+		if prefix, err := netip.ParsePrefix(addr.String()); err == nil && prefix.Addr().Unmap() == ip {
+			return false
+		}
+	}
+	return true
 }
 
 // gatewayBusy is true when the gateway did not answer in time. That happens now

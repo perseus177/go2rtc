@@ -87,7 +87,7 @@ func sweep(now time.Time) {
 
 			if tooLong {
 				onMax(prod.url)
-				stream.Stop()
+				stream.Stop(nil)
 			} else if idle {
 				stream.stopIdle(prod)
 			}
@@ -121,35 +121,84 @@ func StopIdle(match func(url string) bool) {
 	}
 }
 
-// StopAll ends all streams with a matching source, and returns how many of them
-// were running.
-func StopAll(match func(url string) bool) (n int) {
+// Renew gives running matching sources another Max from now, and returns how
+// many there were. It is for a person who joins a stream that others have been
+// watching for a while, and must not depend on when those came.
+func Renew(match func(url string) bool) (n int) {
 	for _, stream := range allStreams() {
 		for _, prod := range stream.producers {
-			if match(prod.url) && stream.Stop() {
+			if match(prod.url) && prod.renew() {
 				n++
-				break
 			}
 		}
 	}
 	return
 }
 
-// Stop ends the stream for all its viewers, the source first.
-func (s *Stream) Stop() (running bool) {
+func (p *Producer) renew() bool {
+	// The lock is held for longer only while dialling, and the time of a source
+	// that is being opened has not started yet.
+	for try := 0; !p.mu.TryLock(); try++ {
+		if try == 20 {
+			return false
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	defer p.mu.Unlock()
+
+	if p.state != stateStart {
+		return false
+	}
+	p.startedAt = time.Now()
+	return true
+}
+
+// StopAll ends all streams with a matching source, and returns how many of them
+// were running. Viewers for whom keep is true may go on, and their source with
+// them; kept is how many there were. A nil keep spares nobody.
+func StopAll(match func(url string) bool, keep func(cons core.Consumer) bool) (stopped, kept int) {
+	for _, stream := range allStreams() {
+		for _, prod := range stream.producers {
+			if !match(prod.url) {
+				continue
+			}
+			running, staying := stream.Stop(keep)
+			if running {
+				stopped++
+			}
+			kept += staying
+			break
+		}
+	}
+	return
+}
+
+// Stop ends the stream for its viewers, the source first. Those for whom keep is
+// true stay, and the source only ends when there are none.
+func (s *Stream) Stop(keep func(cons core.Consumer) bool) (running bool, kept int) {
+	var leaving, staying []core.Consumer
+
 	s.mu.Lock()
-	consumers := append([]core.Consumer(nil), s.consumers...)
-	s.consumers = nil
-	for _, prod := range s.producers {
-		if prod.stop() {
-			running = true
+	for _, cons := range s.consumers {
+		if keep != nil && keep(cons) {
+			staying = append(staying, cons)
+		} else {
+			leaving = append(leaving, cons)
+		}
+	}
+	s.consumers = staying
+	if len(staying) == 0 {
+		for _, prod := range s.producers {
+			if prod.stop() {
+				running = true
+			}
 		}
 	}
 	s.mu.Unlock()
 
 	// Not under the lock, a viewer that ends removes itself from the stream.
-	for _, cons := range consumers {
+	for _, cons := range leaving {
 		_ = cons.Stop()
 	}
-	return
+	return running, len(staying)
 }

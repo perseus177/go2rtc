@@ -142,14 +142,55 @@ func TestBattery(t *testing.T) {
 	require.NoError(t, stream.AddConsumer(first))
 	require.NoError(t, streamLow.AddConsumer(second))
 	all := func(url string) bool { return url == camera || url == low }
-	require.Equal(t, 2, StopAll(all))
+	stopped, kept := StopAll(all, nil)
+	require.Equal(t, 2, stopped)
+	require.Zero(t, kept)
 	require.Equal(t, stateNone, prod.state)
 	require.Equal(t, stateNone, prodLow.state)
 	require.EqualValues(t, 1, first.stops.Load())
-	require.Zero(t, StopAll(all))
+	stopped, _ = StopAll(all, nil)
+	require.Zero(t, stopped)
 
 	// a viewer that finds out later that it has ended must not hurt
 	stream.RemoveConsumer(first)
-	require.NoError(t, stream.AddConsumer(newViewer()))
+	browser, player := newViewer(), newViewer()
+	require.NoError(t, stream.AddConsumer(browser))
 	require.Equal(t, stateStart, prod.state)
+
+	// a second viewer shares the source, and gets the whole time as well
+	dials.Store(0)
+	maxed.Store(0)
+	require.NoError(t, stream.AddConsumer(player))
+	require.Zero(t, dials.Load())
+	prod.startedAt = time.Now().Add(-4 * time.Minute)
+	require.Zero(t, Renew(func(url string) bool { return url == low }))
+	require.Equal(t, 1, Renew(all), "the other quality is not running")
+	sweep(time.Now().Add(299 * time.Second))
+	require.Equal(t, stateStart, prod.state)
+	require.Zero(t, maxed.Load())
+
+	// ending the browsers leaves the player alone, and the source it needs
+	isPlayer := func(cons core.Consumer) bool { return cons == core.Consumer(player) }
+	stopped, kept = StopAll(all, isPlayer)
+	require.Zero(t, stopped)
+	require.Equal(t, 1, kept)
+	require.EqualValues(t, 1, browser.stops.Load())
+	require.Zero(t, player.stops.Load())
+	require.Equal(t, []core.Consumer{player}, stream.consumers)
+	require.Equal(t, stateStart, prod.state)
+	require.True(t, prod.watched())
+
+	// the browser finds out, and that must not end the player either
+	stream.RemoveConsumer(browser)
+	sweep(time.Now().Add(time.Minute))
+	require.Equal(t, stateStart, prod.state)
+
+	// without a player there is nobody to wait for
+	stream.RemoveConsumer(player)
+	require.NoError(t, stream.AddConsumer(newViewer()))
+	stopped, kept = StopAll(all, isPlayer)
+	require.Equal(t, 1, stopped)
+	require.Zero(t, kept)
+	require.Equal(t, stateNone, prod.state)
+	require.Zero(t, Renew(all))
 }

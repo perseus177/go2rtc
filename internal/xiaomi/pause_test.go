@@ -2,11 +2,16 @@ package xiaomi
 
 import (
 	"errors"
+	"net"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/AlexxIT/go2rtc/pkg/core"
+	"github.com/AlexxIT/go2rtc/pkg/rtsp"
+	"github.com/AlexxIT/go2rtc/pkg/webrtc"
 	"github.com/AlexxIT/go2rtc/pkg/xiaomi/legacy"
 	"github.com/stretchr/testify/require"
 )
@@ -126,7 +131,7 @@ func TestAllow(t *testing.T) {
 
 	code, body := post("POST", "?mac=abcd")
 	require.Equal(t, 200, code)
-	require.JSONEq(t, `{"allowed":1}`, body)
+	require.JSONEq(t, `{"allowed":1,"renewed":0}`, body)
 	require.NoError(t, checkPause(camera, now))
 	require.Error(t, checkPause(other, now)) // only the one that was asked for
 
@@ -143,6 +148,31 @@ func TestAllow(t *testing.T) {
 	require.Equal(t, 405, code)
 	code, _ = post("POST", "")
 	require.Equal(t, 400, code)
+}
+
+// Closing the picture in Home Assistant must not end the one on the TV.
+func TestExternalPlayer(t *testing.T) {
+	over := func(remote string) core.Consumer {
+		return &rtsp.Conn{Connection: core.Connection{RemoteAddr: remote}}
+	}
+
+	require.True(t, externalPlayer(over("203.0.113.7:39586")))
+	require.True(t, externalPlayer(over("[2001:db8::7]:39586")))
+
+	// Home Assistant itself, by whatever address of this machine
+	require.False(t, externalPlayer(over("127.0.0.1:39586")))
+	require.False(t, externalPlayer(over("[::1]:39586")))
+	require.False(t, externalPlayer(over("[::ffff:127.0.0.1]:39586")))
+	own, err := net.InterfaceAddrs()
+	require.NoError(t, err)
+	for _, addr := range own {
+		ip := netip.MustParsePrefix(addr.String()).Addr()
+		require.False(t, externalPlayer(over(netip.AddrPortFrom(ip, 39586).String())), ip)
+	}
+
+	// a browser is never one, and neither is what can't be told
+	require.False(t, externalPlayer(&webrtc.Conn{Connection: core.Connection{RemoteAddr: "203.0.113.7:39586"}}))
+	require.False(t, externalPlayer(over("")))
 }
 
 // Viewers left open never get the camera back, but whoever closes them waits
