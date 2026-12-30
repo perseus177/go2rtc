@@ -41,6 +41,8 @@ type p2pCreds struct {
 	// from the previous credentials when the key did not change, so that a
 	// key change can be logged with how long the previous key was in use.
 	KeySince time.Time `json:"key_since"`
+
+	saved time.Time // when they were last written to the disk
 }
 
 // Query parameters that getLegacyURL and getMissURL fill in from the cloud.
@@ -138,10 +140,25 @@ func rememberP2P(did, rawURL string) {
 			)
 		}
 	}
+	// Those with the same device key are as good after a restart, so there is no
+	// need to write every few minutes.
+	save := prev == nil || creds.KeySince == now || now.Sub(prev.saved) >= freshSave
+	creds.saved = now
+	if !save {
+		creds.saved = prev.saved
+	}
 	p2pCache[did] = creds
 	p2pCacheMu.Unlock()
 
-	saveP2PCache()
+	if save {
+		saveP2PCache()
+	}
+}
+
+func hasP2P(did string) bool {
+	p2pCacheMu.Lock()
+	defer p2pCacheMu.Unlock()
+	return p2pCache[did] != nil
 }
 
 // cachedP2PURL rebuilds the dial URL for a device from the last credentials
@@ -183,11 +200,15 @@ type cachedProducer struct {
 	core.Producer
 	did string
 	age time.Duration
+	// A battery camera can stay silent for reasons of its own, and during an
+	// outage there is nothing to replace the credentials with. The pause after a
+	// few failures (pause.go) limits what trying them again costs.
+	keep bool
 }
 
 func (p *cachedProducer) Start() error {
 	err := p.Producer.Start()
-	if lp, ok := p.Producer.(*legacy.Producer); ok && lp.Recv == 0 {
+	if lp, ok := p.Producer.(*legacy.Producer); ok && lp.Recv == 0 && !p.keep {
 		log.Warn().Msgf(
 			"xiaomi: cached P2P credentials for did=%s (issued %s ago) brought no media, dropping them",
 			p.did, p.age.Round(time.Second),

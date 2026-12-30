@@ -29,6 +29,7 @@ func Init() {
 			Linger   int    `yaml:"linger"`
 			Max      int    `yaml:"max"`
 			Language string `yaml:"language"`
+			Renew    int    `yaml:"renew"`
 		} `yaml:"xiaomi_battery"`
 	}
 	app.LoadConfig(&v)
@@ -44,6 +45,7 @@ func Init() {
 		standInLanguage = v.Battery.Language
 	}
 	initBattery(v.Battery.Linger, v.Battery.Max)
+	keepP2PFresh(time.Duration(v.Battery.Renew) * time.Second)
 
 	streams.HandleFunc("xiaomi", func(rawURL string) (core.Producer, error) {
 		started := time.Now()
@@ -97,7 +99,8 @@ func openCamera(rawURL string) (prod core.Producer, stage, wakeup string, err er
 			return nil, stageCloud, "", err
 		}
 		if age > 0 {
-			cached = &cachedProducer{did: u.Query().Get("did"), age: age}
+			query := u.Query()
+			cached = &cachedProducer{did: query.Get("did"), age: age, keep: sleeps(query.Get("model"))}
 		}
 	}
 
@@ -109,7 +112,7 @@ func openCamera(rawURL string) (prod core.Producer, stage, wakeup string, err er
 		prod, err = xiaomi.Dial(rawURL)
 	}
 	if err != nil {
-		if cached != nil {
+		if cached != nil && !cached.keep {
 			// Could not even connect with them; they are no good.
 			log.Warn().Msgf(
 				"xiaomi: cached P2P credentials for did=%s rejected (%s), dropping them",
@@ -276,9 +279,12 @@ func cloudUserRequest(user *url.Userinfo, apiURL, params string) ([]byte, error)
 func getCameraURL(u *url.URL) (string, time.Duration, error) {
 	did := u.Query().Get("did")
 
-	rawURL, err := getCloudCameraURL(u)
+	ask := freshCameraURL
+	if sleeps(u.Query().Get("model")) && hasP2P(did) {
+		ask = patientCameraURL
+	}
+	rawURL, err := ask(u)
 	if err == nil {
-		rememberP2P(did, rawURL)
 		return rawURL, 0, nil
 	}
 
@@ -467,7 +473,7 @@ func wakeUpCamera(u *url.URL) <-chan string {
 	query := u.Query()
 	did, mac, model := query.Get("did"), query.Get("mac"), query.Get("model")
 
-	if !sleeps(model) {
+	if !sleeps(model) || cloudDown.Load() {
 		return nil
 	}
 
