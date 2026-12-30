@@ -57,6 +57,7 @@ func Init() {
 			return nil, err
 		}
 		stopOtherQualities(rawURL)
+		leaveCard(rawURL)
 		prod, stage, wakeup, err := openCamera(rawURL)
 		messages, steps := gatewayReport(prod, err)
 		logOpen(rawURL, stage, time.Since(started), wakeup, messages, steps, err)

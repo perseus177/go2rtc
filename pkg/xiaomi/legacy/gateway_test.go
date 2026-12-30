@@ -19,11 +19,14 @@ import (
 // fakeGateway speaks just enough TUTK to act as an EC2 gateway that stops
 // cooperating at a chosen point.
 type fakeGateway struct {
-	conn     net.PacketConn
-	login    bool     // answers the login
-	commands bool     // acknowledges commands
-	frames   [][]byte // sent in a loop after the first video start
-	message  string   // sent once, on the first video start
+	conn       net.PacketConn
+	login      bool     // answers the login
+	commands   bool     // acknowledges commands
+	frames     [][]byte // sent in a loop after the first video start
+	message    string   // sent once, on the first video start
+	card       *fakeCard
+	shortAudio bool
+	status     string // what it says when a recording is to be played
 
 	mu   sync.Mutex
 	seen []uint32
@@ -62,6 +65,12 @@ func (g *fakeGateway) serve() {
 			g.send(addr, res)
 
 		case "\x07\x04\x21": // session message
+			if msg[14] == 0x1c {
+				if g.card != nil {
+					g.card.handle(addr, msg[28:n])
+				}
+				continue
+			}
 			if msg[29] != 0x70 {
 				if g.login {
 					g.send(addr, sessionMsg("\x00\x14", 56))
@@ -75,6 +84,9 @@ func (g *fakeGateway) serve() {
 
 			if g.commands {
 				g.send(addr, sessionMsg("\x00\x71", 24))
+			}
+			if cmd == cmdPlayback {
+				go g.play(addr)
 			}
 			if cmd == cmdVideoStart {
 				g.once.Do(func() {

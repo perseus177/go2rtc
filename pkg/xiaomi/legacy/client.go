@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/tutk"
@@ -65,6 +66,8 @@ func NewClient(rawURL string) (*Client, error) {
 		key:   key,
 		model: model,
 		mac:   query.Get("mac"),
+
+		playback: make(chan string, 4),
 	}
 
 	c.step("connect", conn.ConnectTime)
@@ -110,6 +113,10 @@ type Client struct {
 	messagesMu sync.Mutex
 	messages   []string
 
+	// What the gateway says about the recording it plays.
+	playback chan string
+	played   atomic.Bool // to the end
+
 	steps string
 }
 
@@ -144,6 +151,15 @@ func (c *Client) readMessages() {
 			c.messages = append(c.messages, text)
 		}
 		c.messagesMu.Unlock()
+
+		if ctrlType == cmdPlaybackStatus {
+			if status := playbackStatus(data); status != "" {
+				select {
+				case c.playback <- status:
+				default:
+				}
+			}
+		}
 	}
 }
 
@@ -183,6 +199,8 @@ func (c *Client) ReadPacket() (hdr, payload []byte, err error) {
 		if (c.model == ModelAqaraG2 && hdr[0] == tutk.CodecH265) ||
 			(c.model == ModelIMILABEC2 && tutk.IsVideoCodec(hdr[0])) {
 			payload, err = DecodeVideo(payload, c.key)
+		} else if len(payload) < 8 {
+			payload = nil // damaged, there is not even a nonce
 		} else {
 			// ModelAqaraG2: audio AAC
 			// ModelIMILABA1: video HEVC, audio PCMA

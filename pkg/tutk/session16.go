@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"sync"
 	"time"
 )
 
@@ -44,6 +45,7 @@ type Session16 struct {
 	rawCmd chan []byte
 	rawPkt chan [2][]byte
 
+	seqMu      sync.Mutex // the worker sends as well, not only the client
 	seqSendCh0 uint16
 	seqSendCh1 uint16
 
@@ -368,6 +370,7 @@ func (s *Session16) msgAck0008(msg28 []byte) []byte {
 }
 
 func (s *Session16) SessionWrite(chID byte, buf []byte) error {
+	s.seqMu.Lock()
 	switch chID {
 	case 0:
 		binary.LittleEndian.PutUint16(buf[6:], s.seqSendCh0)
@@ -377,6 +380,7 @@ func (s *Session16) SessionWrite(chID byte, buf []byte) error {
 		s.seqSendCh1++
 		buf[14] = 1 // channel
 	}
+	s.seqMu.Unlock()
 	_, err := s.conn.Write(buf)
 	return err
 }

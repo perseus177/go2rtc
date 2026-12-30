@@ -42,6 +42,8 @@ func initBattery(linger, max int) {
 
 	api.HandleFunc("api/xiaomi/stop", apiStop)
 	api.HandleFunc("api/xiaomi/allow", apiAllow)
+	api.HandleFunc("api/xiaomi/card", apiCard)
+	api.HandleFunc("api/xiaomi/card/clip", apiCardClip)
 }
 
 // insteadOf is newStandIn for the streams package, which can't tell a nil *standIn

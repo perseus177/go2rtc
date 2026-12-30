@@ -68,7 +68,8 @@ type Conn struct {
 	ver    []byte
 	err    error
 	cmdMu  sync.Mutex
-	cmdAck func()
+	cmdAck atomic.Pointer[func()]
+	rdt    atomic.Pointer[RDT]
 
 	// How long it took to get here.
 	ConnectTime, LoginTime time.Duration
@@ -132,10 +133,11 @@ func (c *Conn) WriteCommand(ctrlType uint32, ctrlData []byte) error {
 	timeout := time.NewTicker(time.Second)
 	defer timeout.Stop()
 
-	c.cmdAck = func() {
+	ack := func() {
 		repeat.Store(0)
 		timeout.Reset(1)
 	}
+	c.cmdAck.Store(&ack)
 
 	buf := c.session.SendIOCtrl(ctrlType, ctrlData)
 
@@ -172,8 +174,13 @@ func (c *Conn) Error() error {
 
 func (c *Conn) worker() {
 	defer c.session.Close()
+	defer func() {
+		if r := c.rdt.Load(); r != nil {
+			r.hangUp()
+		}
+	}()
 
-	buf := make([]byte, 1200)
+	buf := make([]byte, 2048) // a full RDT packet does not fit into 1200
 
 	for {
 		n, err := c.Read(buf)
@@ -188,8 +195,8 @@ func (c *Conn) worker() {
 		case msgError:
 			return
 		case msgCommandAck:
-			if c.cmdAck != nil {
-				c.cmdAck()
+			if ack := c.cmdAck.Load(); ack != nil {
+				(*ack)()
 			}
 		}
 	}
@@ -241,7 +248,10 @@ func (c *Conn) handleMsg(msg []byte) int {
 				_, _ = c.Write(msgAckCh5(msg))
 				return msgCh5
 			}
-		case 0x1c:
+		case rdtChannel:
+			if r := c.rdt.Load(); r != nil && len(msg) > msgHhrSize {
+				r.handle(msg[msgHhrSize:])
+			}
 			return msgUnknownCh1c
 		}
 	case 0x18:

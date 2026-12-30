@@ -144,6 +144,27 @@ func StopIdle(match func(url string) bool) {
 	}
 }
 
+// Running is true when a matching source runs, or is being opened.
+func Running(match func(url string) bool) bool {
+	for _, stream := range allStreams() {
+		for _, prod := range stream.producers {
+			if !match(prod.url) {
+				continue
+			}
+			if !prod.lockUnlessDialling() {
+				return true
+			}
+			running := prod.state == stateStart && prod.standIn() == nil
+			prod.mu.Unlock()
+
+			if running {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Renew gives running matching sources another Max from now, and returns how
 // many there were. It is for a person who joins a stream that others have been
 // watching for a while, and must not depend on when those came.
