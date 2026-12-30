@@ -27,7 +27,7 @@ func fakeCloud(t *testing.T, answer func(u *url.URL) (string, error)) (path stri
 		p2pCacheMu.Lock()
 		p2pCache = map[string]*p2pCreds{}
 		p2pCacheMu.Unlock()
-		cloudDown.Store(false)
+		cloudDownAt.Store(0)
 	}
 	reset()
 	t.Cleanup(func() {
@@ -80,7 +80,7 @@ func TestOutage(t *testing.T) {
 	require.NoError(t, err)
 	require.Positive(t, age)
 	require.Equal(t, "b", field(t, rawURL, "sign"))
-	require.True(t, cloudDown.Load())
+	require.True(t, cloudDown())
 
 	// From then on nobody waits for the cloud, not even for the wake-up call.
 	calls = 0
@@ -89,11 +89,20 @@ func TestOutage(t *testing.T) {
 	require.Zero(t, calls)
 	require.Nil(t, wakeUpCamera(u))
 
+	// Without a renewal, somebody who opens a camera later finds out.
+	cloudDownAt.Store(time.Now().Add(-3 * freshRetry).UnixNano())
+	calls = 0
+	_, age, err = getCameraURL(u)
+	require.NoError(t, err)
+	require.Positive(t, age)
+	require.Equal(t, 1, calls)
+	require.True(t, cloudDown())
+
 	// The renewal finds out that it is over.
 	fail, sign = nil, "c"
 	_, err = freshCameraURL(u)
 	require.NoError(t, err)
-	require.False(t, cloudDown.Load())
+	require.False(t, cloudDown())
 	rawURL, age, err = getCameraURL(u)
 	require.NoError(t, err)
 	require.Zero(t, age)
@@ -107,7 +116,7 @@ func TestRefusalIsNoOutage(t *testing.T) {
 	u, _ := url.Parse(ec2Source)
 	_, _, err := getCameraURL(u)
 	require.ErrorContains(t, err, "no P2P credentials")
-	require.False(t, cloudDown.Load())
+	require.False(t, cloudDown())
 }
 
 func TestSlowCloud(t *testing.T) {

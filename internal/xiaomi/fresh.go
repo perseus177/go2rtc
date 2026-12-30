@@ -21,8 +21,17 @@ const (
 	freshSave     = 30 * time.Minute // between writes while the key is the same
 )
 
-// cloudDown is set while the last call failed to reach the cloud at all.
-var cloudDown atomic.Bool
+// cloudDownAt is when the cloud was last found out of reach, in nanoseconds, and
+// zero once it has answered again.
+var cloudDownAt atomic.Int64
+
+// cloudDown says whether to do without the cloud. Not for ever on the word of one
+// failure: when nothing asks regularly (keepP2PFresh is off), the next one who
+// opens a camera after a while finds out whether it is back.
+func cloudDown() bool {
+	at := cloudDownAt.Load()
+	return at != 0 && time.Since(time.Unix(0, at)) < 2*freshRetry
+}
 
 // askCloud is getCloudCameraURL, replaced in the tests.
 var askCloud = getCloudCameraURL
@@ -35,7 +44,7 @@ func keepP2PFresh(every time.Duration) {
 		time.Sleep(10 * time.Second) // the streams have to be there
 		for {
 			renewP2P()
-			if cloudDown.Load() {
+			if cloudDownAt.Load() != 0 {
 				time.Sleep(min(freshRetry, every))
 			} else {
 				time.Sleep(every)
@@ -73,7 +82,11 @@ func freshCameraURL(u *url.URL) (string, error) {
 
 	var netErr *url.Error
 	down := errors.As(err, &netErr)
-	if cloudDown.Swap(down) != down {
+	at := int64(0)
+	if down {
+		at = time.Now().UnixNano()
+	}
+	if was := cloudDownAt.Swap(at) != 0; was != down {
 		if down {
 			log.Warn().Msg("xiaomi: the cloud cannot be reached, cameras are opened with the P2P credentials it issued last")
 		} else {
@@ -94,7 +107,7 @@ var (
 // patientCameraURL is freshCameraURL for somebody who is waiting for the picture
 // of a camera we have credentials for.
 func patientCameraURL(u *url.URL) (string, error) {
-	if cloudDown.Load() {
+	if cloudDown() {
 		return "", errCloudDown
 	}
 

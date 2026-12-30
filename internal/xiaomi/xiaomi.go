@@ -473,7 +473,7 @@ func wakeUpCamera(u *url.URL) <-chan string {
 	query := u.Query()
 	did, mac, model := query.Get("did"), query.Get("mac"), query.Get("model")
 
-	if !sleeps(model) || cloudDown.Load() {
+	if !sleeps(model) || cloudDown() {
 		return nil
 	}
 
